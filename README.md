@@ -67,6 +67,7 @@ visible_if = { env = "prod" }
 - `{x}` is always exactly one argument. It is never split or passed through a shell.
 - `{x...}` expands a list into several arguments.
 - `{?x:text}` includes `text` only when `x` is set or true.
+- `type = "file"` gives an upload field, and `{x}` is the path of the run's copy of the file.
 - Every run also gets `$RUN_ID`, `$RUN_PARAMS_JSON` (path to a JSON file of all values, deleted when the run ends) and `$RUN_ARTIFACTS_DIR`.
 
 Check config in CI with `cue validate --config <dir>` (exit code 1 on errors, `--json` available).

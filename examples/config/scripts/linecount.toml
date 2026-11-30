@@ -1,0 +1,12 @@
+name = "Count lines"
+description = "Upload a text file and count its lines and words."
+tags = ["demo"]
+command = ["sh", "-c", "printf 'lines: %s\\nwords: %s\\n' \"$(wc -l < \"$1\")\" \"$(wc -w < \"$1\")\"", "_", "{file}"]
+
+[[params]]
+name = "file"
+label = "Text file"
+type = "file"
+accept = [".txt", ".csv", ".log", ".md"]
+max_size = "5mb"
+required = true

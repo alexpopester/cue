@@ -49,6 +49,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .merge(crate::api_auth::routes())
         .merge(crate::api_ops::routes())
         .merge(crate::api_term::routes())
+        .merge(crate::api_uploads::routes())
         .fallback(|| async { problem(StatusCode::NOT_FOUND, "Not found", "no such API route") })
 }
 
@@ -188,6 +189,9 @@ fn param_view(p: &cue_core::config::Param) -> J {
         if let Some(Source::Static(opts)) = &p.source {
             m.insert("options".into(), json!(opts));
         }
+        if let Some((max, _)) = p.upload_limits() {
+            m.insert("max_bytes".into(), json!(max));
+        }
     }
     v
 }
@@ -229,7 +233,7 @@ async fn openapi() -> Response {
 }
 
 /// A script `id` may see (`view`), or 404 so hidden scripts look missing.
-fn visible_script(
+pub(crate) fn visible_script(
     st: &AppState,
     id: &Identity,
     script_id: &str,
@@ -371,13 +375,34 @@ async fn create_run(
             Some(json!({ "errors": res.errors })),
         )));
     }
-    let launch = render_launch(&script, &res.values).map_err(|e| {
+    // `file` parameters: claim the uploads and point at their run-dir copies.
+    let mut values = res.values;
+    let run_id = cue_core::ids::RunId::new();
+    let run_dir = st.runner.runs_dir.join(run_id.to_string());
+    let claimed = crate::api_uploads::claim_inputs(&st, &id.user, &script, &mut values, &run_dir)
+        .map_err(|errors| {
+        ApiError::from(problem_with(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Invalid parameters",
+            "one or more parameters are invalid",
+            Some(json!({ "errors": errors })),
+        ))
+    })?;
+    let mut launch = render_launch(&script, &values).map_err(|e| {
+        claimed.restore(&st);
         ApiError::from(problem(
             StatusCode::UNPROCESSABLE_ENTITY,
             "Cannot build command",
             &e,
         ))
     })?;
+    if let J::Object(m) = &mut launch.display_params {
+        for r in &claimed.rows {
+            m.insert(r.param.clone(), J::String(r.name.clone()));
+        }
+    }
+    launch.run_id = Some(run_id);
+    launch.inputs = claimed.inputs(&st.data_dir);
     let trigger = if id.is_token() { "api" } else { "manual" };
     match st
         .runner
@@ -394,11 +419,14 @@ async fn create_run(
             );
             Ok(json_resp(StatusCode::CREATED, run_view_for(&st, &id, &row)))
         }
-        Err(SubmitError::LimitReached(msg)) => Err(ApiError::from(problem(
-            StatusCode::CONFLICT,
-            "Concurrency limit reached",
-            &msg,
-        ))),
+        Err(SubmitError::LimitReached(msg)) => {
+            claimed.restore(&st);
+            Err(ApiError::from(problem(
+                StatusCode::CONFLICT,
+                "Concurrency limit reached",
+                &msg,
+            )))
+        }
         Err(SubmitError::Io(e)) => Err(internal(e)),
     }
 }
@@ -600,7 +628,7 @@ async fn run_output(
         .or(q.from)
         .unwrap_or(0);
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(64);
-    tokio::spawn(stream_output(st, row, from, tx));
+    tokio::spawn(stream_output(st, ident, row, from, tx));
     Ok(Sse::new(RxStream(rx))
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
         .into_response())
@@ -637,6 +665,7 @@ impl Utf8Carry {
 /// Tail `output.frames` from `from`, then send `end` once the run is terminal.
 async fn stream_output(
     st: Arc<AppState>,
+    ident: Identity,
     row: RunRow,
     from: u64,
     tx: mpsc::Sender<Result<Event, Infallible>>,
@@ -683,9 +712,9 @@ async fn stream_output(
         }
         if let Some(done) = terminal {
             let _ = tx
-                .send(Ok(Event::default()
-                    .event("end")
-                    .data(with_result(&st, run_view(&done), done.id).to_string())))
+                .send(Ok(Event::default().event("end").data(
+                    with_result(&st, run_view_for(&st, &ident, &done), done.id).to_string(),
+                )))
                 .await;
             return;
         }

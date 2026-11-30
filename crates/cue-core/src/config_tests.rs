@@ -675,3 +675,35 @@ fn unknown_parameter_keys_are_errors() {
     );
     assert!(loaded.scripts.contains_key("ok"));
 }
+
+#[test]
+fn file_parameters() {
+    let d = TempDir::new();
+    d.script(
+        "f.toml",
+        "name = \"F\"\ncommand = [\"cat\", \"{f}\"]\n[[params]]\nname = \"f\"\ntype = \"file\"\naccept = [\".csv\"]\nmax_size = \"2mb\"\n[[params]]\nname = \"g\"\ntype = \"file\"\n",
+    );
+    d.script(
+        "bad.toml",
+        "name = \"B\"\ncommand = [\"cat\", \"{f}\"]\n[[params]]\nname = \"f\"\ntype = \"file\"\naccept = [\"csv\"]\nmax_size = \"lots\"\ndefault = \"x\"\n[[schedules]]\nwhen = \"@daily\"\nparams = { f = \"x\" }\n",
+    );
+    let loaded = load_scripts(&d.0);
+    let f = &loaded.scripts["f"];
+    let (max, accept) = f.param("f").unwrap().upload_limits().unwrap();
+    assert_eq!((max, accept), (2 << 20, &[".csv".to_string()][..]));
+    assert_eq!(f.param("g").unwrap().upload_limits().unwrap().0, 10 << 20);
+    let msg: String = loaded
+        .errors
+        .iter()
+        .map(|e| e.message.as_str())
+        .collect::<Vec<_>>()
+        .join("; ");
+    for want in [
+        "accept entries",
+        "max_size",
+        "can't have a default",
+        "can't be set in a schedule",
+    ] {
+        assert!(msg.contains(want), "{want}: {msg}");
+    }
+}

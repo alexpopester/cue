@@ -176,7 +176,10 @@ pub fn check(kind: &ParamKind, pattern: Option<&regex::Regex>, v: &Value) -> Res
                 Err("expected a date and time like 2026-01-31T13:45".into())
             }
         }
-        (ParamKind::Choice { .. } | ParamKind::Path { .. }, Value::Str(_)) => Ok(()),
+        (
+            ParamKind::Choice { .. } | ParamKind::Path { .. } | ParamKind::File { .. },
+            Value::Str(_),
+        ) => Ok(()),
         (ParamKind::MultiChoice { min, max, .. }, Value::List(l)) => {
             if let Some(min) = min
                 && l.len() < *min

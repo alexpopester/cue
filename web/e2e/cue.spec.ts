@@ -94,3 +94,14 @@ test('create and revoke an API token', async ({ page }) => {
 	const after = await page.request.get('/api/v1/me', { headers: { Authorization: `Bearer ${token}` } });
 	expect(after.status()).toBe(401);
 });
+
+test('upload a file for a run', async ({ page }) => {
+	await login(page, 'alice', 'alice-pass-1234');
+	await page.getByRole('link', { name: /Count lines/ }).click();
+	await page.getByLabel(/Data file/).setInputFiles({ name: 'my data.csv', mimeType: 'text/csv', buffer: Buffer.from('a\nb\nc\n') });
+	await expect(page.getByTestId('uploaded')).toContainText('my_data.csv');
+	await page.getByRole('button', { name: 'Run', exact: true }).click();
+	await expect(page).toHaveURL(/\/runs\//);
+	await expect(page.getByRole('log')).toContainText('3 lines in my_data.csv');
+	await expect(page.getByText('data=my_data.csv')).toBeVisible();
+});

@@ -26,9 +26,10 @@ test('prefill: query params become typed values by param type', () => {
 		{ name: 'svc', type: 'multi_choice' },
 		{ name: 'n', type: 'int' },
 		{ name: 'dry', type: 'bool' },
-		{ name: 'token', type: 'secret' }
+		{ name: 'token', type: 'secret' },
+		{ name: 'f', type: 'file' }
 	];
-	const q = new URLSearchParams('env=prod&svc=api&svc=web&n=3&dry=true&token=x&unknown=1');
+	const q = new URLSearchParams('env=prod&svc=api&svc=web&n=3&dry=true&token=x&f=a.csv&unknown=1');
 	assert.deepEqual(prefillFromQuery(params, q), { env: 'prod', svc: ['api', 'web'], n: '3', dry: true });
 });
 
@@ -36,9 +37,10 @@ test('toQuery round-trips non-secret values', () => {
 	const params = [
 		{ name: 'env', type: 'choice' },
 		{ name: 'svc', type: 'multi_choice' },
-		{ name: 'token', type: 'secret' }
+		{ name: 'token', type: 'secret' },
+		{ name: 'f', type: 'file' }
 	];
-	const q = toQuery(params, { env: 'prod', svc: ['a', 'b'], token: 'nope' });
+	const q = toQuery(params, { env: 'prod', svc: ['a', 'b'], token: 'nope', f: 'upl_123' });
 	assert.equal(q, 'env=prod&svc=a&svc=b');
 });
 

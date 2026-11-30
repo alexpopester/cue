@@ -5,6 +5,7 @@ pub mod api;
 mod api_auth;
 mod api_ops;
 mod api_term;
+pub mod api_uploads;
 pub mod artifacts;
 pub mod auth;
 pub mod collect;
@@ -113,6 +114,7 @@ impl AppState {
 
     /// One retention pass with the current config (DESIGN §11.4).
     pub fn prune_now(&self) -> Result<retention::PruneReport, store::DbError> {
+        api_uploads::expire(self);
         let loaded = self.loaded();
         let overrides = |id: &str| {
             loaded

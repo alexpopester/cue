@@ -253,7 +253,14 @@ pub enum ParamKind {
     Path {
         options: SourceDef,
     },
-    File,
+    File {
+        /// Largest accepted upload (default 10 MB).
+        #[serde(default)]
+        max_size: Option<String>,
+        /// Allowed file name extensions, e.g. `[".csv"]` (empty: any).
+        #[serde(default)]
+        accept: Vec<String>,
+    },
 }
 
 impl ParamKind {
@@ -265,7 +272,8 @@ impl ParamKind {
             Self::Choice { .. } => &["options", "allow_custom"],
             Self::MultiChoice { .. } => &["options", "min", "max"],
             Self::Path { .. } => &["options"],
-            Self::Secret | Self::Bool | Self::Date | Self::Datetime | Self::File => &[],
+            Self::File { .. } => &["max_size", "accept"],
+            Self::Secret | Self::Bool | Self::Date | Self::Datetime => &[],
         }
     }
 
@@ -281,7 +289,7 @@ impl ParamKind {
             Self::Date => "date",
             Self::Datetime => "datetime",
             Self::Path { .. } => "path",
-            Self::File => "file",
+            Self::File { .. } => "file",
         }
     }
 
@@ -405,6 +413,24 @@ pub struct Param {
     pub deps: BTreeSet<String>,
 }
 
+/// Default `max_size` for file parameters.
+pub const DEFAULT_UPLOAD_MAX: u64 = 10 << 20;
+
+impl Param {
+    /// For `file` parameters: the size limit and allowed extensions.
+    pub fn upload_limits(&self) -> Option<(u64, &[String])> {
+        match &self.kind {
+            ParamKind::File { max_size, accept } => Some((
+                max_size
+                    .as_deref()
+                    .and_then(|s| units::parse_size(s).ok())
+                    .unwrap_or(DEFAULT_UPLOAD_MAX),
+                accept,
+            )),
+            _ => None,
+        }
+    }
+}
 #[derive(Debug, Clone)]
 pub enum Source {
     Static(Vec<Opt>),
@@ -674,6 +700,9 @@ fn compile(
                 Some(p) if p.kind == ParamKind::Secret => e.push(format!(
                     "{ctx}: secret parameter {k:?} can't be set in a schedule"
                 )),
+                Some(p) if p.kind.type_name() == "file" => e.push(format!(
+                    "{ctx}: file parameter {k:?} can't be set in a schedule"
+                )),
                 Some(_) => {}
             }
         }
@@ -815,10 +844,20 @@ fn compile_param(p: &ParamDef, kinds: &Kinds, allow_secret_inputs: bool, e: &mut
     {
         pattern = e.take(regex::Regex::new(re).map_err(|m| format!("{ctx}: invalid pattern: {m}")));
     }
-    if p.kind == ParamKind::File {
-        e.push(format!(
-            "{ctx}: file upload parameters are not implemented yet"
-        ));
+    if let ParamKind::File { max_size, accept } = &p.kind {
+        if let Some(s) = max_size {
+            e.take(units::parse_size(s).map_err(|m| format!("{ctx}: max_size: {m}")));
+        }
+        for a in accept {
+            if !a.starts_with('.') || a.len() < 2 || a.contains(['/', '\\']) {
+                e.push(format!(
+                    "{ctx}: accept entries are file extensions like \".csv\" (got {a:?})"
+                ));
+            }
+        }
+        if p.default.is_some() {
+            e.push(format!("{ctx}: file parameters can't have a default"));
+        }
     }
 
     let source = p

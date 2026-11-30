@@ -93,6 +93,63 @@
         }
       }
     },
+    "/scripts/{id}/uploads": {
+      "post": {
+        "summary": "Upload a file for a `file` parameter (raw request body); pass the returned id as the parameter's value in POST /runs. Unused uploads expire after 24 hours.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/scriptId"
+          },
+          {
+            "name": "param",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "filename",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Original file name; reduced to a safe basename and checked against the parameter's `accept` list"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "{ id, name, size }"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "413": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "429": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
     "/runs": {
       "get": {
         "summary": "Run history, newest first",

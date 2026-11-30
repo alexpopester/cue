@@ -131,6 +131,19 @@ CREATE TABLE subscriptions (
 );
 CREATE INDEX subscriptions_script ON subscriptions (script_id);
 "#,
+    r#"
+-- Files uploaded for `file` parameters, waiting to be used by a run.
+CREATE TABLE uploads (
+    id         TEXT PRIMARY KEY,
+    user       TEXT NOT NULL,
+    script_id  TEXT NOT NULL,
+    param      TEXT NOT NULL,
+    name       TEXT NOT NULL,
+    size       INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX uploads_user ON uploads (user);
+"#,
 ];
 
 #[path = "store_schedules.rs"]
@@ -140,6 +153,10 @@ pub use schedules::*;
 #[path = "store_subscriptions.rs"]
 mod subscriptions;
 pub use subscriptions::*;
+
+#[path = "store_uploads.rs"]
+mod uploads;
+pub use uploads::*;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RunRow {
