@@ -35,6 +35,11 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --release --locked -p cue-cli --features "${CARGO_FEATURES}" \
     && cp target/release/cue /cue
 
+# --- just the static binary (release artifacts) ------------------------------
+#   docker build --target binary --output type=local,dest=dist .
+FROM scratch AS binary
+COPY --from=build /cue /cue
+
 # --- runtime ----------------------------------------------------------------
 FROM ${ALPINE_IMAGE}
 # tini reaps orphaned script processes (Cue's supervisors detach from it);

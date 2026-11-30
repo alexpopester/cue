@@ -36,3 +36,7 @@ stack-up:
 
 stack-down:
     cd deploy/compose && docker compose down
+
+# Static x86-64 Linux binary (OIDC included) in dist/, via the Dockerfile's build stage.
+release-binary:
+    docker build --target binary --output type=local,dest=dist .

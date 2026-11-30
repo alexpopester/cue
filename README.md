@@ -13,11 +13,24 @@ running script**.
 ## Quick start
 
 ```sh
-nix develop            # or install Rust ≥ 1.88, Node ≥ 22.18 and pnpm yourself
+nix develop            # or install Rust ≥ 1.89, Node ≥ 22.18 and pnpm yourself
 just build             # builds web/ then target/release/cue with the UI embedded
 ./target/release/cue serve --config examples/config
 # open http://127.0.0.1:7070
 ```
+
+## Installing
+
+| How | Command |
+|---|---|
+| **Nix** | `nix build github:alexpopester/cue` (or add it as a flake input; the package is `packages.<system>.default`) |
+| **Static Linux binary** | Download from the GitHub releases, or build it: `just release-binary` writes `dist/cue` (x86-64, statically linked, OIDC included) |
+| **Docker** | See [deploy/README.md](deploy/README.md): a single container, or Cue + Authelia + Caddy |
+| **systemd** | [deploy/systemd/cue.service](deploy/systemd/cue.service) has install steps in its header |
+
+Under systemd, keep `KillMode=process`. Each run has its own supervisor process, and the default
+(`control-group`) would kill every running script whenever the service restarts. With `process`, runs carry on
+and the restarted server picks them back up. This was tested by restarting the service mid-run.
 
 ## Defining a script
 
