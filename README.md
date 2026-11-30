@@ -75,7 +75,8 @@ Set `auth.mode` in `server.toml`:
 |---|---|
 | `none` (default) | Single user on your own machine. Everyone is admin, and Cue refuses to listen on anything but loopback. |
 | `local` | Users and passwords managed by Cue: `cue user add alice`. |
-| `proxy` | Behind oauth2-proxy or Authelia forward-auth (for Keycloak, Authelia, Google…). Cue trusts `X-Forwarded-User` / `X-Forwarded-Groups` only from `auth.proxy.trusted_proxies`. |
+| `oidc` | Log in through an OpenID Connect provider (Keycloak, Authelia, Authentik…). Needs a binary built with `--features oidc` (`just build` includes it). |
+| `proxy` | Behind oauth2-proxy or Authelia forward-auth. Cue trusts `X-Forwarded-User` / `X-Forwarded-Groups` only from `auth.proxy.trusted_proxies`. |
 
 ```toml
 # server.toml
@@ -98,6 +99,30 @@ permissions = ["view", "run", "view_runs:all", "stop_runs:own"]
 [admins]
 users = ["alice"]
 ```
+
+### OIDC (Keycloak, Authelia, Authentik)
+
+Register Cue with your IdP as a **confidential client** using the authorization code flow, with the redirect URI
+`<public_url>/api/v1/auth/oidc/callback`. Then:
+
+```toml
+# server.toml
+public_url = "https://cue.example.com"
+[auth]
+mode = "oidc"
+[auth.oidc]
+issuer = "https://sso.example.com/realms/ops"   # Keycloak: …/realms/<realm>; Authelia: https://auth.example.com
+client_id = "cue"
+client_secret_file = "/run/secrets/cue-oidc"
+display_name = "Keycloak"                       # "Log in with Keycloak"
+# groups_claim = "groups"                       # array or comma-separated; read from userinfo if not in the ID token
+# username_claim = "preferred_username"         # falls back to `sub`
+# token_auth = "basic"                          # or "post" (client_secret_post)
+# ca_file = "/etc/cue/internal-ca.pem"          # IdP with a private CA
+```
+
+Group names from the IdP feed `access.toml` grants, and Keycloak's leading `/` is stripped. In Keycloak, add a
+"Group Membership" mapper (claim `groups`, full path off) to the client. In Authelia, include the `groups` scope.
 
 API tokens: create personal tokens on the Profile page, or service tokens for CI with
 `cue token create --service --name ci --scripts deploy --perms view,run`. Send them as

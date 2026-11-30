@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+pub mod idp;
+
 pub struct Env {
     pub root: PathBuf,
     pub port: u16,
@@ -54,7 +56,7 @@ impl Env {
         std::fs::write(
             root.join("config/server.toml"),
             format!(
-                "data_dir = \"{}\"\n[runner]\nmax_concurrent = 4\n{server_extra}\n",
+                "data_dir = \"{}\"\nrunner.max_concurrent = 4\n{server_extra}\n",
                 root.join("data").display()
             ),
         )

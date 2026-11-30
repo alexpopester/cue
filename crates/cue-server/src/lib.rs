@@ -4,7 +4,11 @@
 pub mod api;
 mod api_auth;
 pub mod auth;
+#[cfg(feature = "oidc")]
+mod httpc;
 pub mod log;
+#[cfg(feature = "oidc")]
+pub mod oidc;
 pub mod resolve;
 pub mod runner;
 pub mod secret;
@@ -36,6 +40,8 @@ pub struct AppState {
     pub runner: Arc<Runner>,
     pub resolver: Resolver,
     pub auth: Auth,
+    #[cfg(feature = "oidc")]
+    pub oidc: Option<oidc::Oidc>,
     /// Config files as of the last reload (taken before loading, so edits
     /// during a load trigger another).
     fingerprint: std::sync::Mutex<Vec<(PathBuf, Option<std::time::SystemTime>)>>,
@@ -118,6 +124,18 @@ pub fn build_state(opts: &ServeOptions, cfg: &ServerConfig) -> Result<Arc<AppSta
         Err(e) if cfg.auth.mode != AuthMode::None => return Err(e),
         Err(_) => AccessConfig::default(),
     };
+    #[cfg(feature = "oidc")]
+    let oidc = match cfg.auth.mode {
+        AuthMode::Oidc => Some(oidc::Oidc::new(
+            cfg.auth.oidc.clone(),
+            cfg.oidc_redirect_uri().unwrap_or_default(),
+        )?),
+        _ => None,
+    };
+    #[cfg(not(feature = "oidc"))]
+    if cfg.auth.mode == AuthMode::Oidc {
+        return Err("auth.mode = \"oidc\" but this cue binary was built without OIDC support; rebuild with `--features oidc`".into());
+    }
     let runner = Arc::new(Runner::new(
         store.clone(),
         runs_dir,
@@ -132,6 +150,8 @@ pub fn build_state(opts: &ServeOptions, cfg: &ServerConfig) -> Result<Arc<AppSta
         runner,
         resolver: Resolver::new(),
         auth: Auth::new(cfg.auth.clone(), cfg.public_url.as_deref(), access),
+        #[cfg(feature = "oidc")]
+        oidc,
         fingerprint: Default::default(),
     });
     state.reload();

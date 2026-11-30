@@ -216,3 +216,14 @@ fn audit_log() {
     assert_eq!(rest.items[0].detail["ip"], "1.2.3.4");
     assert!(rest.next_cursor.is_none());
 }
+
+#[test]
+fn display_name_sync() {
+    let s = store();
+    let id = s.create_user("kate", UserKind::Oidc, None, None).unwrap();
+    s.set_display_name(id, Some("Kate K")).unwrap();
+    assert_eq!(
+        s.user(id).unwrap().unwrap().display_name.as_deref(),
+        Some("Kate K")
+    );
+}

@@ -20,6 +20,9 @@ rustix = { workspace = true, features = ["termios"] }
 serde_json.workspace = true
 tokio.workspace = true
 
+[features]
+oidc = ["cue-server/oidc"]
+
 [dev-dependencies]
 serde_json.workspace = true
 

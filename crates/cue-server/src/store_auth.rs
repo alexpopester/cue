@@ -212,6 +212,14 @@ impl Store {
         Ok(n > 0)
     }
 
+    pub fn set_display_name(&self, id: i64, name: Option<&str>) -> Result<()> {
+        self.conn().execute(
+            "UPDATE users SET display_name = ?2 WHERE id = ?1",
+            params![id, name],
+        )?;
+        Ok(())
+    }
+
     pub fn set_disabled(&self, username: &str, disabled: bool) -> Result<bool> {
         let n = self.conn().execute(
             "UPDATE users SET disabled = ?2 WHERE username = ?1",

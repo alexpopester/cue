@@ -71,8 +71,14 @@ export type Me = {
 	csrf: string;
 	auth_mode: AuthMode;
 };
-export type AuthMode = 'none' | 'local' | 'proxy';
-export type AuthInfo = { mode: AuthMode; password_login: boolean; user: Me | null };
+export type AuthMode = 'none' | 'local' | 'proxy' | 'oidc';
+export type AuthInfo = {
+	mode: AuthMode;
+	password_login: boolean;
+	oidc_login: boolean;
+	oidc_display_name: string | null;
+	user: Me | null;
+};
 export type Token = {
 	id: string;
 	kind: 'personal' | 'service';

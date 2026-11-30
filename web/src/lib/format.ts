@@ -78,3 +78,9 @@ export function loginPath(pathname: string, search: string): string {
 	const next = pathname === '/login' ? safeNext(new URLSearchParams(search).get('next')) : safeNext(pathname + search);
 	return next === '/' ? '/login' : `/login?next=${encodeURIComponent(next)}`;
 }
+
+/** Full-page link that starts an OIDC login and returns to `next`. */
+export function oidcLoginHref(next: string): string {
+	const safe = safeNext(next);
+	return safe === '/' ? '/api/v1/auth/oidc/login' : `/api/v1/auth/oidc/login?next=${encodeURIComponent(safe)}`;
+}
