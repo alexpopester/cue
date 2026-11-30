@@ -1,0 +1,11 @@
+# Who can do what (DESIGN §10.4). The entrypoint's bootstrap user is `admin`.
+[admins]
+users = ["admin"]
+
+# Example: let a group run the demo scripts.
+# [groups]
+# ops = ["alice"]
+# [[grant]]
+# groups = ["ops"]
+# tags = ["demo"]
+# permissions = ["view", "run", "view_runs:own", "stop_runs:own"]

@@ -893,6 +893,10 @@ pub struct OidcConfig {
     pub ca_file: Option<PathBuf>,
     /// Allow a plain-HTTP issuer that isn't on loopback. Never in production.
     pub allow_insecure_http: bool,
+    /// Where to send the browser on logout, for IdPs that don't advertise
+    /// `end_session_endpoint` (Authelia 4.39: `https://auth.example.com/logout?rd=...`).
+    /// Overrides discovery when set.
+    pub logout_url: Option<String>,
 }
 
 impl Default for OidcConfig {
@@ -911,6 +915,7 @@ impl Default for OidcConfig {
             token_auth: TokenAuth::Basic,
             ca_file: None,
             allow_insecure_http: false,
+            logout_url: None,
         }
     }
 }

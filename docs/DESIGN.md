@@ -698,3 +698,14 @@ What phases 0–4 actually built, and where it differs from the sections above:
 | Auth gaps | Grants live only in `access.toml`; inline `[[access]]` in script files is not supported yet. Groups come from `access.toml` and proxy headers. There are no database groups and no user-admin UI; users are managed with `cue user`. A broken `access.toml` stops startup. On hot reload, a broken file keeps the previous grants and shows a config error. |
 | Not yet built | Artifacts and results, schedules, notifications, retention job, PTY mode, `file` params, metrics. Config using unbuilt features (`interactive`, `type = "file"`) is rejected at load with a clear error rather than silently ignored. |
 | Dependencies | 82 third-party crates in the `cue` binary (Linux, normal deps). The auth phase added 13 RustCrypto crates (argon2, BLAKE2b), and moving to rusqlite 0.41 for RUSTSEC-2026-0459 removed 3. The `oidc` feature adds 13 more (95): rustls, rustls-webpki, rustls-pki-types, ring, untrusted, getrandom 0.2 (pulled by ring, alongside our 0.3), tokio-rustls, webpki-roots, zeroize, subtle, once_cell, try-lock and want. webpki-roots' CA data is CDLA-Permissive-2.0, allowed in `deny.toml` for that crate only. 56 npm packages at build time, all published at least 7 days before install. `cargo deny` passes. Minimum Rust is 1.89 (rusqlite 0.41). |
+
+### Containers (2026-11-30)
+
+- `Dockerfile` has three stages. Node builds the UI (build-time only); Rust builds a static musl binary with `--features oidc`; the runtime is Alpine with `tini`, a non-root uid 10001 and busybox `sh` for scripts. The image is about 29 MB. Base images are pinned by digest, and `--locked` / `--frozen-lockfile` keep the build reproducible.
+- **Image entrypoint:** it bootstraps an `admin` user in `local` mode when no users exist, and can wait for a file (`CUE_WAIT_FOR_FILE`).
+- `deploy/compose` runs Cue, Authelia (OIDC provider) and Caddy (TLS) on `cue.localhost` / `auth.cue.localhost`.
+  - A one-shot `setup` container uses the Authelia image's `authelia crypto` commands to generate every secret, a local CA and a certificate, and the users. Nothing secret lives in the repository.
+  - Caddy carries network aliases for both hostnames, so Cue talks to the IdP over the same TLS path as the browser.
+  - Verified end to end with curl as the browser: Cue to Authelia login, then the code exchange, a session, groups from the ID token (Authelia `claims_policy`), permission filtering, a script run in the container, logout through `logout_url`, and restarts reusing secrets.
+- `auth.oidc.logout_url` was added for IdPs without an `end_session_endpoint` (Authelia 4.39).
+- Stopping the container stops the runs inside it: they are reported as `lost`.

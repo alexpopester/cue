@@ -26,3 +26,13 @@ check:
 
 deny:
     cargo deny --all-features check
+
+# Container image (OIDC included) and the Cue + Authelia + Caddy stack.
+docker-build:
+    docker build -t cue .
+
+stack-up:
+    cd deploy/compose && docker compose up -d --build && docker compose logs setup
+
+stack-down:
+    cd deploy/compose && docker compose down

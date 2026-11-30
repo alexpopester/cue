@@ -295,3 +295,35 @@ fn logout_also_ends_the_idp_session() {
         401
     );
 }
+
+#[test]
+fn configured_logout_url_for_idps_without_end_session() {
+    // Authelia 4.39 has no end_session_endpoint; its portal logout is used instead.
+    let idp = FakeIdp::start();
+    let server = format!(
+        "public_url = \"http://cue.test\"\n[auth]\nmode = \"oidc\"\n[auth.oidc]\nissuer = \"{}\"\nclient_id = \"cue\"\nclient_secret = \"s3cret\"\nlogout_url = \"https://auth.example/logout?rd=https%3A%2F%2Fcue.test%2Flogin\"\n",
+        idp.issuer
+    );
+    let env = Env::with(&[("hello", HELLO)], &server, ACCESS);
+    let s = begin(&env, "%2F");
+    idp.add_code("c6", idp.claims("kate", &s.nonce, &["ops"]));
+    let r = callback(&env, "c6", &s.state, Some(&s.state_cookie));
+    let session = cookie(&r, "cue_session").expect("session");
+    let csrf = env
+        .request("GET", "/api/v1/me", None, &[("Cookie", &session)])
+        .json()["csrf"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let out = env.request(
+        "POST",
+        "/api/v1/auth/logout",
+        None,
+        &[("Cookie", &session), ("X-CSRF-Token", &csrf)],
+    );
+    assert_eq!(out.status, 200, "{}", out.body);
+    assert_eq!(
+        out.json()["logout_url"],
+        "https://auth.example/logout?rd=https%3A%2F%2Fcue.test%2Flogin"
+    );
+}

@@ -517,6 +517,9 @@ impl Oidc {
     /// RP-initiated logout URL at the IdP, if it advertises one. The user
     /// comes back to Cue's login page afterwards.
     pub async fn logout_url(&self, id_token: &str) -> Option<String> {
+        if let Some(url) = &self.cfg.logout_url {
+            return Some(url.clone());
+        }
         let d = self.discovery().await.ok()?;
         let ep = d.end_session_endpoint?;
         let back = format!(
