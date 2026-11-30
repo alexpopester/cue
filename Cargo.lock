@@ -166,7 +166,7 @@ dependencies = [
 
 [[package]]
 name = "cue-cli"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "cue-core",
  "cue-server",
@@ -179,7 +179,7 @@ dependencies = [
 
 [[package]]
 name = "cue-core"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "getrandom 0.3.4",
  "regex",
@@ -191,7 +191,7 @@ dependencies = [
 
 [[package]]
 name = "cue-server"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "argon2",
  "axum",
@@ -218,7 +218,7 @@ dependencies = [
 
 [[package]]
 name = "cue-supervisor"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "cue-core",
  "rustix",
