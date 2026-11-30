@@ -6,7 +6,9 @@ set -eu
 cd "$(dirname "$0")"
 BIN="${CUE_BIN:-../../target/release/cue}"
 DIR=$(mktemp -d)
-trap 'rm -rf "$DIR"' EXIT
+# CUE_E2E_KEEP=1 keeps the data (logs, run dirs) for debugging.
+trap '[ -n "${CUE_E2E_KEEP:-}" ] && echo "kept $DIR" >&2 || rm -rf "$DIR"' EXIT
+echo "cue e2e dir: $DIR" >&2
 mkdir -p "$DIR/scripts"
 cp scripts/*.toml "$DIR/scripts/"
 cp access.toml "$DIR/"

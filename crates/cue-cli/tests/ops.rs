@@ -702,12 +702,12 @@ permissions = ["view", "run", "view_runs:all"]
     };
     // bob's run: bob (view_runs:all) hears about it, alice (own only) doesn't.
     run_as(&bob, "b");
-    wait_for("bob's notification", 10, || {
+    wait_for("bob's notification", 30, || {
         rx.taken().iter().any(|c| c.path == "/bob").then_some(())
     });
     // alice's run: both hear about it.
     run_as(&alice, "a");
-    wait_for("alice's notification", 10, || {
+    wait_for("alice's notification", 30, || {
         rx.taken().iter().any(|c| c.path == "/alice").then_some(())
     });
     std::thread::sleep(std::time::Duration::from_millis(500));

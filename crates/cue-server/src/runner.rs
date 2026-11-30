@@ -194,10 +194,22 @@ impl Runner {
             )));
         }
 
-        let id = RunId::new();
+        let id = launch.run_id.unwrap_or_default();
         let dir = self.runs_dir.join(id.to_string());
         let io = |e: std::io::Error| SubmitError::Io(e.to_string());
         std::fs::create_dir_all(dir.join(spec::ARTIFACTS)).map_err(io)?;
+        if !launch.inputs.is_empty() {
+            let inputs = dir.join(spec::INPUTS);
+            std::fs::create_dir_all(&inputs).map_err(io)?;
+            for (src, name) in &launch.inputs {
+                let dest = inputs.join(name);
+                if std::fs::rename(src, &dest).is_err() {
+                    // Different filesystems: copy, then remove.
+                    std::fs::copy(src, &dest).map_err(io)?;
+                    let _ = std::fs::remove_file(src);
+                }
+            }
+        }
 
         let meta = RunMeta {
             run_id: id,

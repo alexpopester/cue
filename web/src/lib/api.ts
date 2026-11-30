@@ -22,7 +22,11 @@ export type Param = {
 	pattern?: string | null;
 	validate?: string | null;
 	allow_custom?: boolean;
+	accept?: string[];
+	max_bytes?: number;
 };
+
+export type Upload = { id: string; name: string; size: number };
 
 export type ScriptSummary = { id: string; name: string; description?: string | null; tags: string[]; group?: string | null };
 export type ScriptDetail = ScriptSummary & {
@@ -175,6 +179,23 @@ export const api = {
 	script: (id: string) => req<ScriptDetail>(`/scripts/${encodeURIComponent(id)}`),
 	resolve: (id: string, values: Record<string, unknown>) => post<Resolution>(`/scripts/${encodeURIComponent(id)}/resolve`, { values }),
 	startRun: (script: string, params: Record<string, unknown>) => post<Run>('/runs', { script, params }),
+	/** Send a file for a `file` parameter; pass the returned id as its value. */
+	upload: async (script: string, param: string, file: File): Promise<Upload> => {
+		const q = new URLSearchParams({ param, filename: file.name });
+		const res = await fetch(`/api/v1/scripts/${encodeURIComponent(script)}/uploads?${q}`, {
+			method: 'POST',
+			body: file,
+			headers: { Accept: 'application/json', 'Content-Type': 'application/octet-stream', 'X-CSRF-Token': csrf },
+			credentials: 'same-origin'
+		});
+		const text = await res.text();
+		const body = text ? JSON.parse(text) : null;
+		if (!res.ok) {
+			if (res.status === 401) onUnauthorized?.();
+			throw new ApiError(res.status, body?.title ?? res.statusText, body?.detail ?? '', body?.errors ?? {});
+		}
+		return body as Upload;
+	},
 	runs: (q: Record<string, string | undefined>) => {
 		const s = new URLSearchParams();
 		for (const [k, v] of Object.entries(q)) if (v) s.set(k, v);

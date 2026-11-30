@@ -319,6 +319,10 @@ pub struct Launch {
     pub concurrency_key: Option<String>,
     /// Rendered `collect` globs (absolute; checked against the roots at exit).
     pub collect: Vec<String>,
+    /// Use this run id (the caller rendered paths inside its run dir).
+    pub run_id: Option<cue_core::ids::RunId>,
+    /// Uploaded files to move into `inputs/`: (source, file name).
+    pub inputs: Vec<(std::path::PathBuf, String)>,
 }
 
 pub fn render_launch(script: &Script, values: &BTreeMap<String, Value>) -> Result<Launch, String> {
@@ -359,6 +363,8 @@ pub fn render_launch(script: &Script, values: &BTreeMap<String, Value>) -> Resul
         display_params: to_json(&masked),
         params_json: to_json(values),
         concurrency_key,
+        run_id: None,
+        inputs: Vec::new(),
     })
 }
 

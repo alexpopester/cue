@@ -20,6 +20,8 @@ pub const EXIT: &str = "exit.json";
 pub const PID: &str = "supervisor.pid";
 pub const SOCK: &str = "control.sock";
 pub const ARTIFACTS: &str = "artifacts";
+/// Files uploaded for `file` parameters.
+pub const INPUTS: &str = "inputs";
 
 /// Public run description written by the server (no secret values).
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -465,6 +465,16 @@ async fn create_schedule(
             script.id, p.name
         )));
     }
+    if let Some(p) = script
+        .params
+        .iter()
+        .find(|p| p.upload_limits().is_some() && (p.required || req.params.contains_key(&p.name)))
+    {
+        return Err(invalid(&format!(
+            "{} has a file parameter ({}), and uploads can't be scheduled",
+            script.id, p.name
+        )));
+    }
     if let Some(k) = req.params.keys().find(|k| script.param(k).is_none()) {
         return Err(invalid(&format!("unknown parameter {k:?}")));
     }

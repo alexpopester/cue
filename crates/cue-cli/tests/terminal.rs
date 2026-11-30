@@ -139,3 +139,38 @@ permissions = ["view", "run", "view_runs:all"]
         env.as_session(&alice, "POST", &format!("/api/v1/runs/{r}/kill"), None);
     }
 }
+
+#[test]
+fn end_event_is_the_full_run_view() {
+    // The run page replaces its run with the `end` event: if that lacked
+    // `interactive`, the terminal would vanish the moment the run ended.
+    let env = Env::new(&[("ask", ASK)]);
+    let id = env.start_run("ask", json!({}));
+    let mut ws = Ws::connect(env.port, &format!("/api/v1/runs/{id}/terminal"), &[]).unwrap();
+    let mut out = String::new();
+    ws.read_until(&mut out, "name? ");
+    ws.send_text(&json!({"type": "input", "data": "x\n"}).to_string());
+    ws.read_until(&mut out, "hi x");
+    ws.send_text(&json!({"type": "input", "data": "\n"}).to_string());
+    let _ = ws.read_to_close();
+    env.wait_done(&id);
+    let body = env
+        .request(
+            "GET",
+            &format!("/api/v1/runs/{id}/output"),
+            None,
+            &[("Accept", "text/event-stream")],
+        )
+        .body;
+    let events = common::sse_events(&body);
+    let (_, _, end) = events
+        .iter()
+        .find(|(e, _, _)| e == "end")
+        .expect("end event");
+    let end: serde_json::Value = serde_json::from_str(end).unwrap();
+    let run = env.run(&id);
+    for key in ["interactive", "can_stop", "state", "result"] {
+        assert_eq!(end[key], run[key], "{key}: end={end} run={run}");
+    }
+    assert_eq!(end["interactive"], true);
+}

@@ -46,7 +46,7 @@ export function prefillFromQuery(
 ): Record<string, unknown> {
 	const out: Record<string, unknown> = {};
 	for (const p of params) {
-		if (p.type === 'secret' || !q.has(p.name)) continue;
+		if (p.type === 'secret' || p.type === 'file' || !q.has(p.name)) continue;
 		if (p.type === 'multi_choice') out[p.name] = q.getAll(p.name);
 		else if (p.type === 'bool') out[p.name] = q.get(p.name) === 'true';
 		else out[p.name] = q.get(p.name);
@@ -54,12 +54,12 @@ export function prefillFromQuery(
 	return out;
 }
 
-/** Form values → shareable query string (secrets omitted). */
+/** Form values → shareable query string (secrets and uploads omitted). */
 export function toQuery(params: ParamLike[], values: Record<string, unknown>): string {
 	const q = new URLSearchParams();
 	for (const p of params) {
 		const v = values[p.name];
-		if (p.type === 'secret' || v === undefined || v === null || v === '') continue;
+		if (p.type === 'secret' || p.type === 'file' || v === undefined || v === null || v === '') continue;
 		if (Array.isArray(v)) v.forEach((x) => q.append(p.name, String(x)));
 		else q.append(p.name, String(v));
 	}

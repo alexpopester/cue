@@ -106,8 +106,24 @@ options = ["staging", "prod"]
 | `date` | | `2026-01-31` |
 | `datetime` | | `2026-01-31T14:30` (seconds optional) |
 | `path` | `options` (usually a `files` source) | one of the listed paths |
+| `file` | `accept` (extensions, e.g. `[".csv", ".txt"]`; default any), `max_size` (default `10mb`) | the absolute path of the uploaded file. Can't be scheduled or have a default. |
 
-`file` (upload) parameters are not built yet, and Cue rejects them with an error.
+**Uploads.** For a `file` parameter, the form uploads the file as soon as it's picked. The run gets its own copy at
+`<run dir>/inputs/<file name>`. The name is reduced to letters, digits, `.`, `_` and `-`, so `my data.csv` becomes
+`my_data.csv`. History shows the file name. Uploaded inputs are deleted together with the run's artifacts
+(`keep_artifacts_days`). Uploads that no run used are deleted after 24 hours, and each user can have at most 50 of
+those waiting.
+
+From the API, upload first, then pass the returned id as the parameter's value:
+
+```sh
+id=$(curl -s --data-binary @data.csv -H "Authorization: Bearer $TOKEN" \
+  "https://cue.example.com/api/v1/scripts/import/uploads?param=data&filename=data.csv" | jq -r .id)
+curl -s -H "Authorization: Bearer $TOKEN" https://cue.example.com/api/v1/runs \
+  -d "{\"script\": \"import\", \"params\": {\"data\": \"$id\"}}"
+```
+
+Only the uploader can use an upload, only for the script and parameter it was uploaded for, and only once.
 
 **Options.** `options` is either a list, or a table with one source:
 

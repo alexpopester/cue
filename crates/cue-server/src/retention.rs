@@ -63,6 +63,8 @@ pub fn prune(
                 remove_dir(&artifacts);
                 report.artifact_dirs += 1;
             }
+            // Uploaded inputs go with the artifacts.
+            remove_dir(&dir_of(id).join(cue_core::spec::INPUTS));
             store.mark_artifacts_pruned(id)?;
         }
     }

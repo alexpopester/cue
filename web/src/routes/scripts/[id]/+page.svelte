@@ -68,6 +68,32 @@
 		delete serverErrors[name];
 	}
 
+	// file params: the file is uploaded as soon as it's picked; the value is the upload id.
+	let uploads = $state<Record<string, { name: string; size: number } | 'uploading'>>({});
+	const fmtSize = (n: number) => (n >= 1 << 20 ? `${(n / (1 << 20)).toFixed(1)} MB` : n >= 1024 ? `${(n / 1024).toFixed(1)} KB` : `${n} bytes`);
+
+	async function pickFile(p: Param, input: HTMLInputElement) {
+		const file = input.files?.[0];
+		setValue(p.name, undefined);
+		delete uploads[p.name];
+		if (!file || !script) return;
+		if (p.max_bytes !== undefined && file.size > p.max_bytes) {
+			serverErrors[p.name] = `File too large (limit ${fmtSize(p.max_bytes)})`;
+			input.value = '';
+			return;
+		}
+		uploads[p.name] = 'uploading';
+		try {
+			const up = await api.upload(script.id, p.name, file);
+			uploads[p.name] = { name: up.name, size: up.size };
+			setValue(p.name, up.id);
+		} catch (err) {
+			delete uploads[p.name];
+			input.value = '';
+			serverErrors[p.name] = err instanceof ApiError ? err.detail || err.title : String(err);
+		}
+	}
+
 	function toggleMulti(name: string, value: string, on: boolean) {
 		const cur = Array.isArray(values[name]) ? (values[name] as string[]) : [];
 		setValue(name, on ? [...cur, value] : cur.filter((x) => x !== value));
@@ -165,6 +191,14 @@
 										<option value="">— select —</option>
 										{#each options(p) as o (o.value)}<option value={o.value}>{o.label ?? o.value}</option>{/each}
 									</select>
+								{:else if p.type === 'file'}
+									<input id={inputId(p)} type="file" accept={p.accept?.length ? p.accept.join(',') : undefined} disabled={!canRun} onchange={(e) => pickFile(p, e.currentTarget)} />
+									{#if uploads[p.name] === 'uploading'}
+										<span class="muted small">Uploading…</span>
+									{:else if uploads[p.name]}
+										{@const u = uploads[p.name] as { name: string; size: number }}
+										<span class="muted small" data-testid="uploaded">Uploaded {u.name} ({fmtSize(u.size)})</span>
+									{/if}
 								{:else if p.type === 'multi_choice'}
 									<div class="multi" id={inputId(p)}>
 										{#each options(p) as o (o.value)}
@@ -196,7 +230,7 @@
 		{#if submitError}<p class="error">{submitError}</p>{/if}
 		<div class="row">
 			{#if !canRun}<span class="muted">You can view this script but not run it.</span>{/if}
-			<button type="submit" class="primary" disabled={submitting || !canRun}>{submitting ? 'Starting…' : 'Run'}</button>
+			<button type="submit" class="primary" disabled={submitting || !canRun || Object.values(uploads).includes('uploading')}>{submitting ? 'Starting…' : 'Run'}</button>
 			<button type="button" onclick={copyLink}>{copied ? 'Copied' : 'Copy link'}</button>
 		</div>
 	</form>

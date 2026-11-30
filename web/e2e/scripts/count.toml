@@ -1,0 +1,12 @@
+name = "Count lines"
+description = "Counts the lines in an uploaded file"
+tags = ["demo"]
+command = ["sh", "-c", "echo \"$(wc -l < \"$1\") lines in $(basename \"$1\")\"", "_", "{data}"]
+
+[[params]]
+name = "data"
+label = "Data file"
+type = "file"
+accept = [".txt", ".csv"]
+max_size = "1mb"
+required = true
