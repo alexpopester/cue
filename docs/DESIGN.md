@@ -719,3 +719,23 @@ What phases 0–4 actually built, and where it differs from the sections above:
 - **Nix:** `flake.nix` has `packages.default`, a `buildRustPackage` with `--features oidc`. The UI is a separate derivation whose pnpm dependencies are a fixed-output fetch (`fetchPnpmDeps`, `fetcherVersion = 5`); update its `hash` when `web/pnpm-lock.yaml` changes. In the Nix build, libsqlite3-sys links nixpkgs' SQLite instead of its bundled copy. Tests aren't run in the Nix build (CI runs them).
 - **Static binary:** the Dockerfile's `binary` stage exports the musl `static-pie` binary from the same pinned build (`just release-binary`). `.github/workflows/release.yml` builds it on `v*` tags and publishes a GitHub release with `SHA256SUMS`. Only x86-64 is built for now; arm64 and macOS are not.
 - **systemd:** `deploy/systemd/cue.service` uses `KillMode=process` so supervisors (and their runs) survive service restarts. This was verified with a transient user unit restarted mid-run. Light hardening (`ProtectSystem=full`, `NoNewPrivileges`, …) keeps scripts usable.
+
+### Interactive runs and browser tests (2026-11-30)
+
+- **PTY.**
+  - `interactive = true` gives the script a PTY (rustix `pty` and `termios` features, no new crates).
+  - The supervisor starts it through `cue pty-exec -- argv…`. That helper calls `setsid()` and `TIOCSCTTY` on stdin through rustix's safe wrappers, then execs the script. So the PTY is the controlling terminal: Ctrl-C reaches the foreground process group as SIGINT, and `/dev/tty` and job control work, with no `unsafe` code.
+  - The slave side is opened with `O_NOCTTY` so it never becomes the supervisor's own terminal.
+  - Output is the `pty` stream, masked like the others.
+  - The control socket gains `input` and `resize` commands and no longer times out idle connections.
+- **WebSocket.**
+  - `GET /api/v1/runs/{id}/terminal` is served by `ws.rs`, an in-tree RFC 6455 server of about 200 lines on top of hyper's connection upgrade. axum's `ws` feature (tungstenite) would have added about 17 crates, including duplicate `digest` and `crypto-common` versions, `rand` and `zerocopy`. The in-tree version adds only RustCrypto `sha1` for the handshake key.
+  - Output is replayed from the start and then followed, as binary frames. JSON `input` and `resize` text frames go to the supervisor.
+  - Because browsers send cookies on cross-site WebSocket upgrades, the endpoint checks `Origin` against `Host`.
+  - Only the run's owner with `run_interactive`, or an admin, may connect.
+- **UI.** xterm.js (`@xterm/xterm` and `@xterm/addon-fit`, pinned, with no transitive dependencies) shows the terminal on the run page in place of the log view.
+- **Browser tests.**
+  - Playwright (`@playwright/test`, pinned to nixpkgs' `playwright-driver` version, 3 packages, dev-only).
+  - `web/e2e/serve.sh` starts the release binary with a throwaway config and two users.
+  - Six tests: login and logout, permission filtering, running a script with live output, the interactive terminal (typing into xterm.js), "Schedule this", and API tokens.
+  - The dev shell provides nixpkgs' browsers; CI uses `playwright install --with-deps chromium`. Run locally with `just e2e`.

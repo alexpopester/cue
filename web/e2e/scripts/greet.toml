@@ -1,0 +1,10 @@
+name = "Greet"
+description = "Says hello."
+tags = ["demo"]
+command = ["sh", "-c", 'echo "hello, $1"; echo done >&2', "_", "{who}"]
+[[params]]
+name = "who"
+type = "text"
+label = "Who"
+default = "world"
+required = true

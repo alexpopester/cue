@@ -154,6 +154,20 @@ in. A script can also write `$RUN_RESULT_JSON`, which shows as a card above the 
 {"summary": "Deployed 3 services", "status": "ok", "fields": {"version": "1.4.2"}, "links": [{"label": "Grafana", "url": "https://…"}]}
 ```
 
+## Interactive scripts
+
+Set `interactive = true` and the script runs on a real terminal (PTY). The run page shows it live in the browser,
+where you can type, resize, and press Ctrl-C to interrupt. Prompts, `read`, full-screen programs and `/dev/tty`
+all work. The session is recorded like any other output. Typing into a run needs the `run_interactive`
+permission, and only the run's owner (or an admin) can do it.
+
+```toml
+name = "Maintenance shell"
+interactive = true
+timeout = "30m"
+command = ["bash", "-l"]
+```
+
 ## Schedules
 
 Use **Schedule this** on a script's page, or define schedules in the script file:
@@ -220,6 +234,7 @@ generated on first start. `docker build -t cue .` gives a standalone image. See 
 just check             # fmt, clippy -D warnings, all Rust tests, web check + tests
 just dev-server        # API on :7070 with the example config
 just dev-web           # Vite dev server, /api proxied to :7070
+just e2e                # browser tests (Playwright) against the release binary
 ```
 
 Supply-chain policy: [DESIGN.md §20](docs/DESIGN.md#20-dependency-policy-supply-chain).

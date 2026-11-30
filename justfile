@@ -40,3 +40,7 @@ stack-down:
 # Static x86-64 Linux binary (OIDC included) in dist/, via the Dockerfile's build stage.
 release-binary:
     docker build --target binary --output type=local,dest=dist .
+
+# Browser tests (Playwright) against the release binary with the UI embedded.
+e2e: build
+    cd web && pnpm e2e

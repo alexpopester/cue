@@ -23,7 +23,7 @@
             inherit (finalAttrs) pname version src;
             pnpm = pkgs.pnpm;
             fetcherVersion = 5;
-            hash = "sha256-i9KoSVeuX9PAr1vhL0UV2eQb3haACOCI7gIBIAep3MI=";
+            hash = "sha256-NRkwtpFixA1+W1m9Ugk/PXkSo5AtowCjTdPrSluM/98=";
           };
           nativeBuildInputs = [ pkgs.nodejs_22 pkgs.pnpm pkgs.pnpmConfigHook ];
           buildPhase = "runHook preBuild; pnpm build; runHook postBuild";
@@ -72,6 +72,10 @@
             nodejs_22 pnpm
             just
           ];
+          # Browser tests: nixpkgs' Playwright browsers (npm's downloads don't
+          # run on NixOS). Keep @playwright/test pinned to this version.
+          PLAYWRIGHT_BROWSERS_PATH = "${pkgs.playwright-driver.browsers}";
+          PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS = "true";
         };
       });
 }

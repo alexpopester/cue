@@ -1,7 +1,7 @@
 {
 	"extends": "$app/tsconfig",
 	"include": ["src", "test", "*"],
-	"exclude": ["src/service-worker", "src/**/*.test.ts"],
+	"exclude": ["src/service-worker", "src/**/*.test.ts", "e2e/**", "playwright.config.ts"],
 	"compilerOptions": {
 		"strict": true,
 		"skipLibCheck": true

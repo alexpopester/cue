@@ -6,3 +6,5 @@
 .direnv
 result
 /dist
+/web/test-results
+/web/playwright-report
