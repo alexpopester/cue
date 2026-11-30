@@ -1,0 +1,15 @@
+name = "Hello"
+description = "Greets someone, optionally loudly."
+tags = ["demo"]
+command = ["sh", "-c", "msg=\"hello, $1\"; [ \"$2\" = loud ] && msg=$(echo \"$msg\" | tr a-z A-Z); echo \"$msg\"", "hello", "{who}", "{?loud:loud}"]
+
+[[params]]
+name = "who"
+type = "text"
+label = "Who to greet"
+default = "world"
+required = true
+
+[[params]]
+name = "loud"
+type = "bool"

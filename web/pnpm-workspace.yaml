@@ -1,0 +1,5 @@
+# Supply-chain settings (DESIGN §20).
+# Never install a version published less than 7 days ago (minutes).
+minimumReleaseAge: 10080
+# Dependency install/postinstall scripts are blocked by default; allowlist here if ever needed.
+onlyBuiltDependencies: []

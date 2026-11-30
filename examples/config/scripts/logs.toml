@@ -1,0 +1,21 @@
+# Demo: server-side file picker, ints with bounds, a long-running script.
+name = "Tail a log (demo)"
+group = "Demo"
+tags = ["demo"]
+command = ["tail", "-n", "{lines}", "{file}"]
+timeout = "30s"
+
+[[params]]
+name = "file"
+type = "path"
+label = "Log file"
+options = { files = { root = "/var/log", glob = "*.log" } }
+required = true
+
+[[params]]
+name = "lines"
+type = "int"
+label = "Lines"
+default = 50
+min = 1
+max = 5000

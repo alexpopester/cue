@@ -1,0 +1,11 @@
+# Groups and grants (DESIGN §10.4). Ignored while auth.mode = "none".
+[groups]
+ops = ["alice"]
+
+[[grant]]
+groups = ["ops"]
+tags = ["demo"]
+permissions = ["view", "run", "view_runs:all", "stop_runs:own", "schedule"]
+
+[admins]
+groups = ["ops"]

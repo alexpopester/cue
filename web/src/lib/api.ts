@@ -1,0 +1,101 @@
+// Typed client for /api/v1 (hand-written types; DESIGN §12, docs/openapi.json).
+
+export type Opt = { value: string; label?: string };
+
+export type Param = {
+	name: string;
+	type: 'text' | 'secret' | 'int' | 'float' | 'bool' | 'choice' | 'multi_choice' | 'date' | 'datetime' | 'path' | 'file';
+	label?: string | null;
+	description?: string | null;
+	required: boolean;
+	default?: unknown;
+	group?: string | null;
+	visible_if?: Record<string, unknown> | null;
+	depends_on: string[];
+	dynamic: boolean;
+	options?: Opt[];
+	multiline?: boolean;
+	min?: number | null;
+	max?: number | null;
+	min_len?: number | null;
+	max_len?: number | null;
+	pattern?: string | null;
+	validate?: string | null;
+	allow_custom?: boolean;
+};
+
+export type ScriptSummary = { id: string; name: string; description?: string | null; tags: string[]; group?: string | null };
+export type ScriptDetail = ScriptSummary & { hash: string; timeout_ms: number | null; max_concurrent: number | null; params: Param[] };
+
+export type Field = { visible: boolean; required: boolean; value?: unknown; options?: Opt[]; error?: string };
+export type Resolution = { fields: Record<string, Field>; errors: Record<string, string>; preview: string[] };
+
+export type Run = {
+	id: string;
+	script_id: string;
+	script_name: string;
+	config_hash: string;
+	state: string;
+	trigger: string;
+	user: string;
+	concurrency_key: string | null;
+	params: Record<string, unknown>;
+	display_argv: string[];
+	created_at: number;
+	started_at: number | null;
+	ended_at: number | null;
+	exit_code: number | null;
+	signal: number | null;
+	truncated: boolean;
+	error: string | null;
+};
+
+export type Page<T> = { items: T[]; next_cursor: string | null };
+export type ConfigStatus = { scripts: number; errors: { file: string; message: string }[]; loaded_at: number };
+
+export class ApiError extends Error {
+	constructor(
+		public status: number,
+		public title: string,
+		public detail: string,
+		public errors: Record<string, string> = {}
+	) {
+		super(detail || title);
+	}
+}
+
+async function req<T>(path: string, init?: RequestInit): Promise<T> {
+	const res = await fetch(`/api/v1${path}`, {
+		...init,
+		headers: { Accept: 'application/json', ...(init?.body ? { 'Content-Type': 'application/json' } : {}) }
+	});
+	const text = await res.text();
+	const body = text ? JSON.parse(text) : null;
+	if (!res.ok) {
+		throw new ApiError(res.status, body?.title ?? res.statusText, body?.detail ?? '', body?.errors ?? {});
+	}
+	return body as T;
+}
+
+const post = <T>(path: string, body: unknown) => req<T>(path, { method: 'POST', body: JSON.stringify(body) });
+
+export const api = {
+	scripts: () => req<{ items: ScriptSummary[] }>('/scripts'),
+	script: (id: string) => req<ScriptDetail>(`/scripts/${encodeURIComponent(id)}`),
+	resolve: (id: string, values: Record<string, unknown>) => post<Resolution>(`/scripts/${encodeURIComponent(id)}/resolve`, { values }),
+	startRun: (script: string, params: Record<string, unknown>) => post<Run>('/runs', { script, params }),
+	runs: (q: Record<string, string | undefined>) => {
+		const s = new URLSearchParams();
+		for (const [k, v] of Object.entries(q)) if (v) s.set(k, v);
+		return req<Page<Run>>(`/runs?${s}`);
+	},
+	run: (id: string) => req<Run>(`/runs/${id}`),
+	stop: (id: string) => post<Run>(`/runs/${id}/stop`, {}),
+	kill: (id: string) => post<Run>(`/runs/${id}/kill`, {}),
+	configStatus: () => req<ConfigStatus>('/admin/config')
+};
+
+/** Display argv as a copy-pasteable shell line. */
+export function shellQuote(argv: string[]): string {
+	return argv.map((a) => (/^[\w@%+=:,./-]+$/.test(a) ? a : `'${a.replace(/'/g, `'\\''`)}'`)).join(' ');
+}

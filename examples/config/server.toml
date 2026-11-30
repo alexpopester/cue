@@ -1,0 +1,14 @@
+# Example Cue server config (DESIGN §14). Relative paths resolve against this directory.
+listen = "127.0.0.1:7070"
+data_dir = "../../data"
+allowed_collect_roots = []
+
+[auth]
+mode = "none"   # loopback only
+
+[runner]
+max_concurrent = 4
+
+[retention]
+keep_days = 30
+keep_runs = 500
