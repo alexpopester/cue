@@ -180,6 +180,14 @@ A script file can also have its own rules, e.g. `[[notify]] on = ["succeeded"] c
 deliveries are retried after 1s, 5s and 30s. The Admin page shows recent deliveries. Sending to an `https://`
 URL needs a binary built with the `tls` feature; `just build` and the Docker image include it.
 
+Users can also subscribe themselves on the Profile page, using their own ntfy topic or webhook. They're only
+notified about runs they could see. Because users pick the URL, the admin decides where notifications may go:
+
+```toml
+[subscriptions]
+url_prefixes = ["https://ntfy.sh/", "https://hooks.slack.com/"]   # default: ["https://ntfy.sh/"]; [] turns it off
+```
+
 ## Operations
 
 - **Retention:** settings live in `server.toml` under `[retention]`.

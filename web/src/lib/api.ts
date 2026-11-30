@@ -91,6 +91,7 @@ export type Schedule = {
 export type NewSchedule = { script: string; name?: string; when: string; timezone?: string; params?: Record<string, unknown>; on_missed?: 'skip' | 'run_once' };
 export type Storage = { runs: number; runs_bytes: number; database_bytes: number; retention: Record<string, number> };
 export type Delivery = { id: string; at: number; channel: string; event: string; run_id: string; ok: boolean; attempts: number; error: string | null };
+export type Subscription = { id: number; user: string; script_id: string; events: string[]; kind: 'ntfy' | 'webhook'; url: string; created_at: number };
 export type AuditEvent = { id: number; at: number; actor: string; action: string; target: string | null; detail: unknown };
 
 export type Page<T> = { items: T[]; next_cursor: string | null };
@@ -202,6 +203,9 @@ export const api = {
 	storage: () => req<Storage>('/admin/storage'),
 	runRetention: () => post<{ runs: number; artifact_dirs: number; audit: number }>('/admin/retention', {}),
 	notifications: () => req<{ items: Delivery[] }>('/admin/notifications'),
+	subscriptions: () => req<{ items: Subscription[]; url_prefixes: string[] }>('/me/subscriptions'),
+	subscribe: (s: { script: string; events: string[]; kind: string; url: string }) => post<Subscription>('/me/subscriptions', s),
+	unsubscribe: (id: number) => del(`/me/subscriptions/${id}`),
 	audit: (cursor?: string) => req<Page<AuditEvent>>(`/admin/audit${cursor ? `?cursor=${cursor}` : ''}`)
 };
 
