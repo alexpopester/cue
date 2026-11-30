@@ -6,6 +6,7 @@ mod api_auth;
 mod api_ops;
 pub mod artifacts;
 pub mod auth;
+pub mod collect;
 pub mod httpc;
 pub mod log;
 pub mod metrics;
@@ -176,12 +177,18 @@ pub fn build_state(opts: &ServeOptions, cfg: &ServerConfig) -> Result<Arc<AppSta
     if cfg.auth.mode == AuthMode::Oidc {
         return Err("auth.mode = \"oidc\" but this cue binary was built without OIDC support; rebuild with `--features oidc`".into());
     }
-    let runner = Arc::new(Runner::new(
+    let mut runner = Runner::new(
         store.clone(),
         runs_dir,
         opts.supervisor_exe.clone(),
         cfg.runner.max_concurrent,
-    ));
+    );
+    runner.collect_roots = cfg
+        .allowed_collect_roots
+        .iter()
+        .map(|p| resolve_dir(&opts.config_dir, p))
+        .collect();
+    let runner = Arc::new(runner);
     let state = Arc::new(AppState {
         config_dir: opts.config_dir.clone(),
         data_dir: data_dir.clone(),

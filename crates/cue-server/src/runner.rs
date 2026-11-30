@@ -43,6 +43,8 @@ pub enum StopError {
 pub struct Runner {
     pub store: Arc<Store>,
     pub runs_dir: PathBuf,
+    /// `allowed_collect_roots` from server.toml (DESIGN §8.1).
+    pub collect_roots: Vec<PathBuf>,
     pub supervisor_exe: PathBuf,
     pub max_concurrent: u32,
     pub events: broadcast::Sender<RunRow>,
@@ -69,6 +71,7 @@ impl Runner {
         Self {
             store,
             runs_dir,
+            collect_roots: Vec::new(),
             supervisor_exe,
             max_concurrent,
             events,
@@ -112,6 +115,20 @@ impl Runner {
         self.store.insert_run(&row).map_err(|e| e.to_string())?;
         self.emit(id);
         Ok(row)
+    }
+
+    /// Copy `collect` matches into the artifacts; problems go to `_cue_collect.log`.
+    fn run_collect(&self, row: &RunRow) {
+        let dir = self.runs_dir.join(row.id.to_string());
+        let Ok(bytes) = std::fs::read(dir.join("collect.json")) else {
+            return;
+        };
+        let patterns: Vec<String> = serde_json::from_slice(&bytes).unwrap_or_default();
+        let dest = dir.join(spec::ARTIFACTS);
+        let r = crate::collect::collect(&patterns, &self.collect_roots, &dest);
+        if !r.errors.is_empty() {
+            let _ = std::fs::write(dest.join("_cue_collect.log"), r.errors.join("\n") + "\n");
+        }
     }
 
     /// Store the script's `$RUN_RESULT_JSON`, if it wrote one (DESIGN §8.2).
@@ -197,6 +214,13 @@ impl Runner {
             serde_json::to_vec_pretty(&meta).unwrap_or_default(),
         )
         .map_err(io)?;
+        if !launch.collect.is_empty() {
+            std::fs::write(
+                dir.join("collect.json"),
+                serde_json::to_vec(&launch.collect).unwrap_or_default(),
+            )
+            .map_err(io)?;
+        }
         write_private(
             &dir.join(spec::PARAMS),
             launch.params_json.to_string().as_bytes(),
@@ -347,6 +371,7 @@ impl Runner {
                 if self.store.finish_run(row.id, &exit).unwrap_or(false) {
                     info!("run {} finished: {:?}", row.id, exit.state);
                     self.ingest_result(&row);
+                    self.run_collect(&row);
                     self.emit(row.id);
                 }
                 changed = true;

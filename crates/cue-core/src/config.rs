@@ -356,6 +356,8 @@ pub struct Script {
     pub retention: ScriptRetention,
     /// Declared artifact patterns (shown as placeholders when missing).
     pub artifacts: Vec<String>,
+    /// Templated absolute globs copied into the artifacts at exit.
+    pub collect: Vec<Vec<Part>>,
     pub schedules: Vec<Schedule>,
     pub notify: Vec<ScriptNotify>,
     pub params: Vec<Param>,
@@ -577,6 +579,35 @@ fn compile(
         Some(parts)
     });
 
+    let mut collect = Vec::new();
+    for pat in &def.collect {
+        let ctx = format!("collect {pat:?}");
+        if !pat.starts_with('/') {
+            e.push(format!("{ctx}: must be an absolute path"));
+            continue;
+        }
+        if pat
+            .rsplit_once('/')
+            .is_some_and(|(dir, _)| dir.contains(['*', '?']))
+        {
+            e.push(format!(
+                "{ctx}: wildcards are only allowed in the last path segment"
+            ));
+            continue;
+        }
+        let Some(parts) = e.take(template::parse_inline(pat).map_err(|m| format!("{ctx}: {m}")))
+        else {
+            continue;
+        };
+        check_inline_refs(&ctx, &parts, &kinds, &mut e);
+        for r in template::part_refs(&parts) {
+            if matches!(kinds.get(r), Some(ParamKind::Secret)) {
+                e.push(format!("{ctx}: references secret parameter {r:?}"));
+            }
+        }
+        collect.push(parts);
+    }
+
     let timeout = opt_duration(&mut e, "timeout", &def.timeout);
     let stop_grace =
         opt_duration(&mut e, "stop_grace", &def.stop_grace).unwrap_or(Duration::from_secs(10));
@@ -588,9 +619,6 @@ fn compile(
     // Not-yet-implemented features fail loudly rather than being silently ignored.
     if def.interactive {
         e.push("interactive (PTY) mode is not implemented yet");
-    }
-    if !def.collect.is_empty() {
-        e.push("collect is not implemented yet (write files to $RUN_ARTIFACTS_DIR instead)");
     }
     for pat in &def.artifacts {
         e.take(crate::glob::validate(pat));
@@ -675,6 +703,7 @@ fn compile(
         max_output,
         retention: def.retention,
         artifacts: def.artifacts,
+        collect,
         schedules,
         notify: def.notify.clone(),
         params,
