@@ -10,7 +10,7 @@
     flake-utils.lib.eachDefaultSystem (system:
       let
         pkgs = nixpkgs.legacyPackages.${system};
-        version = "0.0.1";
+        version = "0.1.0";
 
         # The SvelteKit UI (build-time only; embedded into the binary).
         # Dependencies come from the frozen pnpm lockfile, fetched as a
