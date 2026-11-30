@@ -38,6 +38,7 @@ struct Common {
     listen: Option<SocketAddr>,
     json: bool,
     debug: bool,
+    help: bool,
 }
 
 fn parse_common(parser: &mut lexopt::Parser) -> Result<Common, String> {
@@ -49,6 +50,7 @@ fn parse_common(parser: &mut lexopt::Parser) -> Result<Common, String> {
         listen: None,
         json: false,
         debug: false,
+        help: false,
     };
     if let Ok(l) = std::env::var("CUE_LISTEN") {
         c.listen = Some(l.parse().map_err(|e| format!("CUE_LISTEN: {e}"))?);
@@ -66,6 +68,7 @@ fn parse_common(parser: &mut lexopt::Parser) -> Result<Common, String> {
             }
             Long("json") => c.json = true,
             Long("debug") => c.debug = true,
+            Long("help") | lexopt::Arg::Short('h') => c.help = true,
             other => return Err(other.unexpected().to_string()),
         }
     }
@@ -89,6 +92,10 @@ fn run() -> Result<ExitCode, String> {
     match sub.as_str() {
         "serve" => {
             let c = parse_common(&mut parser)?;
+            if c.help {
+                print!("{HELP}");
+                return Ok(ExitCode::SUCCESS);
+            }
             cue_server::log::set_debug(c.debug);
             let exe =
                 std::env::current_exe().map_err(|e| format!("cannot locate own binary: {e}"))?;
@@ -103,7 +110,14 @@ fn run() -> Result<ExitCode, String> {
             }))?;
             Ok(ExitCode::SUCCESS)
         }
-        "validate" => validate(parse_common(&mut parser)?),
+        "validate" => {
+            let c = parse_common(&mut parser)?;
+            if c.help {
+                print!("{HELP}");
+                return Ok(ExitCode::SUCCESS);
+            }
+            validate(c)
+        }
         "user" => admin::user(&mut parser).map(|()| ExitCode::SUCCESS),
         "token" => admin::token(&mut parser).map(|()| ExitCode::SUCCESS),
         "supervise" => {

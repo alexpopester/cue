@@ -645,3 +645,33 @@ fn interactive_scripts() {
     assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
     assert!(loaded.scripts["i"].interactive);
 }
+
+#[test]
+fn unknown_parameter_keys_are_errors() {
+    let d = TempDir::new();
+    d.script(
+        "typo.toml",
+        "name = \"T\"\ncommand = [\"true\"]\n[[params]]\nname = \"a\"\ntype = \"text\"\nrequird = true\n",
+    );
+    // A key that belongs to another type is a mistake too.
+    d.script(
+        "wrong.toml",
+        "name = \"W\"\ncommand = [\"true\"]\n[[params]]\nname = \"n\"\ntype = \"int\"\nmultiline = true\n",
+    );
+    d.script(
+        "ok.toml",
+        "name = \"O\"\ncommand = [\"true\", \"{c}\"]\n[[params]]\nname = \"c\"\ntype = \"choice\"\noptions = [\"x\"]\nallow_custom = true\nlabel = \"C\"\ndescription = \"d\"\nrequired = true\ndefault = \"x\"\ngroup = \"g\"\n",
+    );
+    let loaded = load_scripts(&d.0);
+    let msgs: Vec<&str> = loaded.errors.iter().map(|e| e.message.as_str()).collect();
+    assert_eq!(msgs.len(), 2, "{msgs:?}");
+    assert!(
+        msgs.iter().any(|m| m.contains("unknown key \"requird\"")),
+        "{msgs:?}"
+    );
+    assert!(
+        msgs.iter().any(|m| m.contains("unknown key \"multiline\"")),
+        "{msgs:?}"
+    );
+    assert!(loaded.scripts.contains_key("ok"));
+}

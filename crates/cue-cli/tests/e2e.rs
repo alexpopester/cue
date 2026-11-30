@@ -432,3 +432,22 @@ fn embedded_ui_assets_are_served_with_cache_headers() {
     assert!(r.header("cache-control").unwrap().contains("immutable"));
     assert_eq!(env.get("/_app/immutable/nope.js").status, 404);
 }
+
+#[test]
+fn every_command_has_help() {
+    let env = Env::new(&[]);
+    for args in [
+        &["--help"][..],
+        &["serve", "--help"],
+        &["validate", "-h"],
+        &["user", "--help"],
+        &["token", "-h"],
+        &["user", "help"],
+    ] {
+        let (ok, out, err) = env.cli(args, "");
+        assert!(ok, "{args:?} failed: {err}");
+        assert!(out.contains("USAGE:"), "{args:?}: {out}");
+    }
+    let (_, out, _) = env.cli(&["token", "help"], "");
+    assert!(out.starts_with("USAGE:\n    cue user add"), "{out}");
+}
