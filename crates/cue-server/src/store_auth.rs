@@ -81,10 +81,12 @@ pub struct SessionRow {
     pub expires_at: i64,
     pub ip: Option<String>,
     pub user_agent: Option<String>,
+    /// OIDC only: the ID token, sent as `id_token_hint` on logout.
+    #[serde(skip)]
+    pub id_token: Option<String>,
 }
 
-const SESSION_COLS: &str =
-    "id_hash, public_id, user_id, csrf, created_at, last_seen_at, expires_at, ip, user_agent";
+const SESSION_COLS: &str = "id_hash, public_id, user_id, csrf, created_at, last_seen_at, expires_at, ip, user_agent, id_token";
 
 fn session_row(r: &Row) -> Result<SessionRow> {
     Ok(SessionRow {
@@ -97,6 +99,7 @@ fn session_row(r: &Row) -> Result<SessionRow> {
         expires_at: r.get(6)?,
         ip: r.get(7)?,
         user_agent: r.get(8)?,
+        id_token: r.get(9)?,
     })
 }
 
@@ -265,7 +268,9 @@ impl Store {
 
     pub fn create_session(&self, s: &SessionRow) -> Result<()> {
         self.conn().execute(
-            &format!("INSERT INTO sessions ({SESSION_COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)"),
+            &format!(
+                "INSERT INTO sessions ({SESSION_COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)"
+            ),
             params![
                 s.id_hash,
                 s.public_id,
@@ -275,7 +280,8 @@ impl Store {
                 s.last_seen_at,
                 s.expires_at,
                 s.ip,
-                s.user_agent
+                s.user_agent,
+                s.id_token
             ],
         )?;
         Ok(())

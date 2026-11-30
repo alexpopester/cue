@@ -460,7 +460,11 @@ impl Oidc {
 
     /// Finish a login from the callback: exchange the code, check the ID
     /// token, return who logged in and where to send them.
-    pub async fn finish(&self, state: &str, code: &str) -> Result<(OidcIdentity, String), String> {
+    pub async fn finish(
+        &self,
+        state: &str,
+        code: &str,
+    ) -> Result<(OidcIdentity, String, String), String> {
         let p = self
             .pending
             .take(state, cue_core::now_ms())
@@ -507,7 +511,26 @@ impl Oidc {
             _ => None,
         };
         let id = extract_identity(&claims, userinfo.as_ref(), &self.cfg)?;
-        Ok((id, p.next))
+        Ok((id, p.next, id_token.to_string()))
+    }
+
+    /// RP-initiated logout URL at the IdP, if it advertises one. The user
+    /// comes back to Cue's login page afterwards.
+    pub async fn logout_url(&self, id_token: &str) -> Option<String> {
+        let d = self.discovery().await.ok()?;
+        let ep = d.end_session_endpoint?;
+        let back = format!(
+            "{}/login",
+            self.redirect_uri
+                .trim_end_matches("/api/v1/auth/oidc/callback")
+        );
+        let sep = if ep.contains('?') { '&' } else { '?' };
+        Some(format!(
+            "{ep}{sep}client_id={}&post_logout_redirect_uri={}&id_token_hint={}",
+            form_encode(&self.cfg.client_id),
+            form_encode(&back),
+            form_encode(id_token)
+        ))
     }
 }
 

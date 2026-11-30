@@ -121,6 +121,8 @@ display_name = "Keycloak"                       # "Log in with Keycloak"
 # ca_file = "/etc/cue/internal-ca.pem"          # IdP with a private CA
 ```
 
+Also register `<public_url>/login` as a post-logout redirect URI: logging out of Cue then ends the IdP session too.
+
 Group names from the IdP feed `access.toml` grants, and Keycloak's leading `/` is stripped. In Keycloak, add a
 "Group Membership" mapper (claim `groups`, full path off) to the client. In Authelia, include the `groups` scope.
 

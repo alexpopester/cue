@@ -101,7 +101,9 @@ impl Env {
             .spawn()
             .unwrap();
         self.server = Some(child);
-        let deadline = Instant::now() + Duration::from_secs(15);
+        // Generous: this detects hangs, not slowness. Freshly linked debug binaries
+        // on a busy disk can take a while to exec (see git log).
+        let deadline = Instant::now() + Duration::from_secs(60);
         while Instant::now() < deadline {
             let log = std::fs::read_to_string(&log_path).unwrap_or_default();
             let fresh = log.get(log_len..).unwrap_or("");
@@ -114,8 +116,28 @@ impl Env {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+        let pid = self.server.as_ref().map(|c| c.id()).unwrap_or(0);
+        let proc =
+            |f: &str| std::fs::read_to_string(format!("/proc/{pid}/{f}")).unwrap_or_default();
+        let threads: Vec<String> = std::fs::read_dir(format!("/proc/{pid}/task"))
+            .map(|d| {
+                d.flatten()
+                    .map(|t| {
+                        let p = t.path();
+                        let r = |f: &str| std::fs::read_to_string(p.join(f)).unwrap_or_default();
+                        format!(
+                            "{} {} wchan={}",
+                            r("comm").trim(),
+                            r("stat").split(' ').nth(2).unwrap_or("?"),
+                            r("wchan")
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         panic!(
-            "server did not start; log:\n{}",
+            "server did not start (pid {pid}); threads: {threads:?}; cmdline: {:?}; log:\n{}",
+            proc("cmdline"),
             std::fs::read_to_string(&log_path).unwrap_or_default()
         );
     }

@@ -77,6 +77,7 @@ fn session(user_id: i64, hash: &str, now: i64) -> SessionRow {
         expires_at: now + 100,
         ip: Some("127.0.0.1".into()),
         user_agent: None,
+        id_token: None,
     }
 }
 
@@ -226,4 +227,23 @@ fn display_name_sync() {
         s.user(id).unwrap().unwrap().display_name.as_deref(),
         Some("Kate K")
     );
+}
+
+#[test]
+fn sessions_keep_the_oidc_id_token() {
+    let s = store();
+    let uid = s.create_user("kate", UserKind::Oidc, None, None).unwrap();
+    let mut row = session(uid, "eeeeeeeeeeee", 1000);
+    row.id_token = Some("a.b.c".into());
+    s.create_session(&row).unwrap();
+    assert_eq!(
+        s.session("eeeeeeeeeeee")
+            .unwrap()
+            .unwrap()
+            .id_token
+            .as_deref(),
+        Some("a.b.c")
+    );
+    let json = serde_json::to_value(s.session("eeeeeeeeeeee").unwrap().unwrap()).unwrap();
+    assert!(json.get("id_token").is_none(), "never sent to clients");
 }

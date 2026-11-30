@@ -377,6 +377,24 @@
         ],
         "summary": "End the current session",
         "responses": {
+          "200": {
+            "description": "Logged out of an OIDC session; send the browser to logout_url to end the IdP session too",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "logout_url": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "logout_url"
+                  ]
+                }
+              }
+            }
+          },
           "204": {
             "description": "Logged out"
           }

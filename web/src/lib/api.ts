@@ -150,7 +150,8 @@ export const api = {
 	authInfo: () => req<AuthInfo>('/auth/info'),
 	me: () => req<Me>('/me'),
 	login: (username: string, password: string) => post<Me>('/auth/login', { username, password }),
-	logout: () => req<null>('/auth/logout', { method: 'POST' }),
+	/** `logout_url` is set when the identity provider's session should end too. */
+	logout: () => req<{ logout_url?: string } | null>('/auth/logout', { method: 'POST' }),
 	tokens: () => req<{ items: Token[] }>('/me/tokens'),
 	createToken: (name: string, expires_days: number) =>
 		post<Token & { token: string }>('/me/tokens', { name, expires_days }),

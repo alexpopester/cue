@@ -177,6 +177,7 @@ pub fn new_session(
     user_id: i64,
     ip: Option<String>,
     user_agent: Option<String>,
+    id_token: Option<String>,
 ) -> Result<(String, SessionRow), rusqlite::Error> {
     let now = cue_core::now_ms();
     let secret = secret::random_hex(32);
@@ -191,6 +192,7 @@ pub fn new_session(
         expires_at: now + st.auth.cfg.session_idle.as_millis() as i64,
         ip,
         user_agent: user_agent.map(|u| u.chars().take(200).collect()),
+        id_token,
     };
     st.store.create_session(&row)?;
     Ok((secret, row))

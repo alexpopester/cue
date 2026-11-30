@@ -64,3 +64,8 @@ all = { level = "warn", priority = -1 }
 [profile.release]
 lto = "thin"
 strip = true
+
+# Dependencies without debug info: much smaller, faster-to-link debug and
+# test binaries (less disk I/O; see the test-harness startup timeout).
+[profile.dev.package."*"]
+debug = false
