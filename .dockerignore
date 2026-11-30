@@ -1,0 +1,12 @@
+# Keep the build context small and free of local state/secrets.
+target
+data
+web/node_modules
+web/build
+web/.svelte-kit
+.direnv
+.git
+result
+**/*.db
+**/*.db-*
+deploy/compose/.env

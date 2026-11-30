@@ -1,0 +1,9 @@
+# Groups come from Authelia (users_database.yml): admin is in `admins`,
+# everyone is in `users`.
+[admins]
+groups = ["admins"]
+
+[[grant]]
+groups = ["users"]
+tags = ["demo"]
+permissions = ["view", "run", "view_runs:own", "stop_runs:own"]

@@ -119,6 +119,7 @@ display_name = "Keycloak"                       # "Log in with Keycloak"
 # username_claim = "preferred_username"         # falls back to `sub`
 # token_auth = "basic"                          # or "post" (client_secret_post)
 # ca_file = "/etc/cue/internal-ca.pem"          # IdP with a private CA
+# logout_url = "https://auth.example.com/logout?rd=https%3A%2F%2Fcue.example.com%2Flogin"  # Authelia 4.39 (no end_session_endpoint)
 ```
 
 Also register `<public_url>/login` as a post-logout redirect URI: logging out of Cue then ends the IdP session too.
@@ -129,6 +130,11 @@ Group names from the IdP feed `access.toml` grants, and Keycloak's leading `/` i
 API tokens: create personal tokens on the Profile page, or service tokens for CI with
 `cue token create --service --name ci --scripts deploy --perms view,run`. Send them as
 `Authorization: Bearer cue_…`.
+
+## Docker
+
+`cd deploy/compose && docker compose up -d --build` starts Cue behind Caddy, logging in through Authelia, with every secret
+generated on first start. `docker build -t cue .` gives a standalone image. See [deploy/README.md](deploy/README.md).
 
 ## Development
 

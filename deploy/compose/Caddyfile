@@ -1,0 +1,15 @@
+# TLS termination for both hostnames with the certificate setup.sh created.
+{
+	auto_https disable_redirects
+	admin off
+}
+
+cue.localhost {
+	tls /certs/public.chain.pem /certs/private.pem
+	reverse_proxy cue:7070
+}
+
+auth.cue.localhost {
+	tls /certs/public.chain.pem /certs/private.pem
+	reverse_proxy authelia:9091
+}

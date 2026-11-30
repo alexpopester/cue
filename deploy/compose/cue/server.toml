@@ -1,0 +1,21 @@
+# Cue behind Caddy, logging in through Authelia (OIDC).
+listen = "0.0.0.0:7070"
+public_url = "https://cue.localhost"
+data_dir = "/var/lib/cue"
+
+[auth]
+mode = "oidc"
+
+[auth.oidc]
+issuer = "https://auth.cue.localhost"
+client_id = "cue"
+client_secret_file = "/run/cue-secrets/oidc_client_secret"
+display_name = "Authelia"
+# The stack's own CA (setup.sh), so Cue can verify https://auth.cue.localhost.
+ca_file = "/run/cue-secrets/ca.crt"
+# Authelia 4.39 has no end_session_endpoint; use its portal logout so logging
+# out of Cue also ends the Authelia session.
+logout_url = "https://auth.cue.localhost/logout?rd=https%3A%2F%2Fcue.localhost%2Flogin"
+
+[runner]
+max_concurrent = 4

@@ -1,0 +1,80 @@
+# Cue + Authelia (OIDC) + Caddy (TLS), fully automatic:
+#
+#   docker compose up -d --build
+#   docker compose logs setup        # the generated passwords
+#   open https://cue.localhost
+#
+# First start: `setup` generates every secret, a local CA/TLS certificate
+# and two users into named volumes. Later starts reuse them.
+# Reset everything: docker compose down -v
+name: cue
+
+services:
+  setup:
+    image: authelia/authelia:4.39.28@sha256:bd97cff4fcbf715b5ff1f9ae286afbe6033afce385302520b0368122d43a6f54
+    entrypoint: ["/bin/sh", "/setup.sh"]
+    volumes:
+      - ./setup.sh:/setup.sh:ro
+      - authelia-secrets:/secrets
+      - cue-secrets:/cue-secrets
+      - certs:/certs
+    restart: "no"
+
+  caddy:
+    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    depends_on:
+      setup:
+        condition: service_completed_successfully
+    ports:
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - certs:/certs:ro
+      - caddy-data:/data
+    networks:
+      default:
+        # Containers reach both sites through Caddy, exactly like the browser.
+        aliases: [cue.localhost, auth.cue.localhost]
+    restart: unless-stopped
+
+  authelia:
+    image: authelia/authelia:4.39.28@sha256:bd97cff4fcbf715b5ff1f9ae286afbe6033afce385302520b0368122d43a6f54
+    depends_on:
+      setup:
+        condition: service_completed_successfully
+    environment:
+      X_AUTHELIA_CONFIG: /config/configuration.yml
+      X_AUTHELIA_CONFIG_FILTERS: template
+      AUTHELIA_IDENTITY_VALIDATION_RESET_PASSWORD_JWT_SECRET_FILE: /secrets/jwt_secret
+      AUTHELIA_SESSION_SECRET_FILE: /secrets/session_secret
+      AUTHELIA_STORAGE_ENCRYPTION_KEY_FILE: /secrets/storage_key
+      AUTHELIA_IDENTITY_PROVIDERS_OIDC_HMAC_SECRET_FILE: /secrets/oidc_hmac
+    volumes:
+      - ./authelia/configuration.yml:/config/configuration.yml:ro
+      - authelia-secrets:/secrets
+      - authelia-data:/data
+    restart: unless-stopped
+
+  cue:
+    build:
+      context: ../..
+    image: cue:local
+    depends_on:
+      setup:
+        condition: service_completed_successfully
+      authelia:
+        condition: service_healthy
+    volumes:
+      - ./cue/server.toml:/etc/cue/server.toml:ro
+      - ./cue/access.toml:/etc/cue/access.toml:ro
+      - cue-secrets:/run/cue-secrets:ro
+      - cue-data:/var/lib/cue
+    restart: unless-stopped
+
+volumes:
+  authelia-secrets:
+  authelia-data:
+  cue-secrets:
+  cue-data:
+  certs:
+  caddy-data:
