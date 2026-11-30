@@ -1,0 +1,46 @@
+# Cue as a systemd service. Install:
+#   sudo useradd --system --home /var/lib/cue --shell /usr/sbin/nologin cue
+#   sudo install -m 755 cue /usr/local/bin/cue
+#   sudo install -d -m 755 /etc/cue && sudo cp -r server.toml access.toml scripts /etc/cue/
+#   sudo cp cue.service /etc/systemd/system/ && sudo systemctl daemon-reload
+#   sudo systemctl enable --now cue
+#
+# In /etc/cue/server.toml use: data_dir = "/var/lib/cue"
+
+[Unit]
+Description=Cue: a web UI and API for your scripts
+Documentation=https://github.com/alexpopester/cue
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cue
+Group=cue
+ExecStart=/usr/local/bin/cue serve --config /etc/cue
+Restart=on-failure
+RestartSec=2
+
+# Runs keep going while the server restarts: every run has its own
+# supervisor process. The default (KillMode=control-group) would kill them
+# all on stop/restart, so only stop the server process itself.
+KillMode=process
+
+# /var/lib/cue (runs, database), owned by the service user.
+StateDirectory=cue
+StateDirectoryMode=0750
+WorkingDirectory=/var/lib/cue
+
+# Hardening that doesn't get in the way of typical scripts. Scripts run as
+# this user with these restrictions; loosen them if a script needs more.
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

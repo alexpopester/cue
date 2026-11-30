@@ -713,3 +713,9 @@ What phases 0–4 actually built, and where it differs from the sections above:
   - Verified end to end with curl as the browser: Cue to Authelia login, then the code exchange, a session, groups from the ID token (Authelia `claims_policy`), permission filtering, a script run in the container, logout through `logout_url`, and restarts reusing secrets.
 - `auth.oidc.logout_url` was added for IdPs without an `end_session_endpoint` (Authelia 4.39).
 - Stopping the container stops the runs inside it: they are reported as `lost`.
+
+### Packaging (phase 7, 2026-11-30)
+
+- **Nix:** `flake.nix` has `packages.default`, a `buildRustPackage` with `--features oidc`. The UI is a separate derivation whose pnpm dependencies are a fixed-output fetch (`fetchPnpmDeps`, `fetcherVersion = 5`); update its `hash` when `web/pnpm-lock.yaml` changes. In the Nix build, libsqlite3-sys links nixpkgs' SQLite instead of its bundled copy. Tests aren't run in the Nix build (CI runs them).
+- **Static binary:** the Dockerfile's `binary` stage exports the musl `static-pie` binary from the same pinned build (`just release-binary`). `.github/workflows/release.yml` builds it on `v*` tags and publishes a GitHub release with `SHA256SUMS`. Only x86-64 is built for now; arm64 and macOS are not.
+- **systemd:** `deploy/systemd/cue.service` uses `KillMode=process` so supervisors (and their runs) survive service restarts. This was verified with a transient user unit restarted mid-run. Light hardening (`ProtectSystem=full`, `NoNewPrivileges`, …) keeps scripts usable.

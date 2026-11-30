@@ -1,0 +1,48 @@
+name: release
+
+# Tag vX.Y.Z to publish a GitHub release with a static Linux binary.
+# Run manually (workflow_dispatch) to build the artifacts without releasing.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The Dockerfile's build stage: pinned Node/Rust/Alpine images, frozen
+      # lockfiles, OIDC included, static musl output.
+      - name: Build static binary
+        run: docker build --target binary --output type=local,dest=dist .
+      - name: Package
+        run: |
+          cd dist
+          name="cue-${GITHUB_REF_NAME}-x86_64-linux-musl"
+          tar -czf "${name}.tar.gz" cue
+          sha256sum "${name}.tar.gz" > SHA256SUMS
+          rm cue
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: dist/
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: dist
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --generate-notes
