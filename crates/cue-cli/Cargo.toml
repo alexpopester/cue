@@ -21,6 +21,7 @@ serde_json.workspace = true
 tokio.workspace = true
 
 [features]
+tls = ["cue-server/tls"]
 oidc = ["cue-server/oidc"]
 
 [dev-dependencies]

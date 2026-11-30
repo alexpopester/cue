@@ -388,3 +388,203 @@ fn oidc_config() {
     let cfg = ServerConfig::load(&d.0).unwrap();
     assert_eq!(cfg.auth.oidc.token_auth, TokenAuth::Post);
 }
+
+#[test]
+fn retention_settings() {
+    let d = TempDir::new();
+    let cfg = ServerConfig::load(&d.0).unwrap();
+    assert_eq!(
+        (
+            cfg.retention.keep_days,
+            cfg.retention.keep_runs,
+            cfg.retention.keep_artifacts_days,
+            cfg.retention.audit_keep_days
+        ),
+        (90, 1000, 30, 365)
+    );
+    d.script(
+        "a.toml",
+        "name = \"A\"\ncommand = [\"true\"]\nretention = { keep_runs = 5 }\n",
+    );
+    d.script("b.toml", "name = \"B\"\ncommand = [\"true\"]\n");
+    let loaded = load_scripts(&d.0);
+    assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+    let a = &loaded.scripts["a"];
+    assert_eq!(a.retention.keep_runs, Some(5));
+    assert_eq!(a.retention.keep_days, None);
+    assert_eq!(loaded.scripts["b"].retention, ScriptRetention::default());
+    assert_error(
+        "name = \"x\"\ncommand = [\"true\"]\nretention = { keep_forever = true }\n",
+        "keep_forever",
+    );
+}
+
+#[test]
+fn metrics_config() {
+    let d = TempDir::new();
+    let cfg = ServerConfig::load(&d.0).unwrap();
+    assert!(
+        !cfg.metrics.enabled,
+        "off by default: script names would leak"
+    );
+    fs::write(d.0.join("metrics-token"), "t0ken\n").unwrap();
+    fs::write(
+        d.0.join("server.toml"),
+        "[metrics]\nenabled = true\ntoken_file = \"metrics-token\"\n",
+    )
+    .unwrap();
+    let cfg = ServerConfig::load(&d.0).unwrap();
+    assert!(cfg.metrics.enabled);
+    assert_eq!(cfg.metrics.token.as_deref(), Some("t0ken"));
+    fs::write(
+        d.0.join("server.toml"),
+        "[metrics]\nenabled = true\ntoken_file = \"missing\"\n",
+    )
+    .unwrap();
+    assert!(ServerConfig::load(&d.0).unwrap_err().contains("token_file"));
+}
+
+#[test]
+fn artifacts_declared_and_collect_not_yet() {
+    let d = TempDir::new();
+    d.script(
+        "a.toml",
+        "name = \"A\"\ncommand = [\"true\"]\nartifacts = [\"*.pdf\", \"out/report.txt\"]\n",
+    );
+    let loaded = load_scripts(&d.0);
+    assert_eq!(
+        loaded.scripts["a"].artifacts,
+        vec!["*.pdf", "out/report.txt"]
+    );
+    assert_error(
+        "name = \"x\"\ncommand = [\"true\"]\ncollect = [\"/tmp/x\"]\n",
+        "collect is not implemented",
+    );
+    assert_error(
+        "name = \"x\"\ncommand = [\"true\"]\nartifacts = [\"*/x.txt\"]\n",
+        "last path segment",
+    );
+}
+
+#[test]
+fn file_defined_schedules() {
+    let d = TempDir::new();
+    d.script(
+        "backup.toml",
+        r#"
+name = "Backup"
+command = ["echo", "{target}"]
+[[params]]
+name = "target"
+type = "text"
+[[schedules]]
+name = "nightly"
+when = "0 2 * * *"
+timezone = "+01:00"
+params = { target = "db" }
+on_missed = "run_once"
+[[schedules]]
+when = "every 15m"
+"#,
+    );
+    let loaded = load_scripts(&d.0);
+    assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+    let s = &loaded.scripts["backup"].schedules;
+    assert_eq!(s.len(), 2);
+    assert_eq!(s[0].name, "nightly");
+    assert_eq!(s[0].when_src, "0 2 * * *");
+    assert_eq!(s[0].timezone, "+01:00");
+    assert_eq!(s[0].on_missed, OnMissed::RunOnce);
+    assert_eq!(s[0].params["target"], "db");
+    assert_eq!(s[0].run_as, "schedule");
+    assert!(s[0].enabled);
+    // Defaults.
+    assert_eq!(s[1].name, "2", "unnamed schedules are numbered from 1");
+    assert_eq!(s[1].timezone, "UTC");
+    assert_eq!(s[1].on_missed, OnMissed::Skip);
+
+    let base = "name = \"x\"\ncommand = [\"echo\", \"{p}\"]\n[[params]]\nname = \"p\"\ntype = \"text\"\n[[params]]\nname = \"tok\"\ntype = \"secret\"\n";
+    assert_error(
+        &format!("{base}[[schedules]]\nwhen = \"61 * * * *\"\n"),
+        "minute",
+    );
+    assert_error(
+        &format!("{base}[[schedules]]\nwhen = \"@daily\"\ntimezone = \"Mars/Olympus\"\n"),
+        "time zone",
+    );
+    assert_error(
+        &format!("{base}[[schedules]]\nwhen = \"@daily\"\nparams = {{ nope = 1 }}\n"),
+        "unknown parameter",
+    );
+    assert_error(
+        &format!("{base}[[schedules]]\nwhen = \"@daily\"\nparams = {{ tok = \"s3cret\" }}\n"),
+        "secret",
+    );
+    assert_error(
+        &format!("{base}[[schedules]]\nwhen = \"@daily\"\non_missed = \"panic\"\n"),
+        "panic",
+    );
+    assert_error(
+        &format!(
+            "{base}[[schedules]]\nname = \"a\"\nwhen = \"@daily\"\n[[schedules]]\nname = \"a\"\nwhen = \"@daily\"\n"
+        ),
+        "duplicate schedule name",
+    );
+}
+
+#[test]
+fn notification_config() {
+    let d = TempDir::new();
+    fs::write(d.0.join("hook-secret"), "sh-secret\n").unwrap();
+    fs::write(
+        d.0.join("server.toml"),
+        r#"
+[channels.ops]
+type = "webhook"
+url = "https://hooks.example.com/cue"
+secret_file = "hook-secret"
+[channels.phone]
+type = "ntfy"
+url = "https://ntfy.sh/cue-alerts"
+[[notify]]
+on = ["failed", "timed_out"]
+channel = "ops"
+tags = ["prod"]
+"#,
+    )
+    .unwrap();
+    let cfg = ServerConfig::load(&d.0).unwrap();
+    assert_eq!(cfg.channels["ops"].kind, ChannelKind::Webhook);
+    assert_eq!(cfg.channels["ops"].secret.as_deref(), Some("sh-secret"));
+    assert_eq!(cfg.channels["phone"].kind, ChannelKind::Ntfy);
+    assert_eq!(cfg.notify[0].on, vec!["failed", "timed_out"]);
+    assert_eq!(cfg.notify[0].tags, vec!["prod"]);
+
+    let bad = |toml: &str, needle: &str| {
+        fs::write(d.0.join("server.toml"), toml).unwrap();
+        let e = ServerConfig::load(&d.0).unwrap_err();
+        assert!(e.contains(needle), "{e:?} should mention {needle:?}");
+    };
+    bad(
+        "[[notify]]\non = [\"failed\"]\nchannel = \"nope\"\n",
+        "unknown channel",
+    );
+    bad(
+        "[channels.x]\ntype = \"ntfy\"\nurl = \"https://n\"\n[[notify]]\non = [\"exploded\"]\nchannel = \"x\"\n",
+        "exploded",
+    );
+    bad("[channels.x]\ntype = \"ntfy\"\nurl = \"ftp://n\"\n", "http");
+    bad(
+        "[channels.x]\ntype = \"carrier-pigeon\"\nurl = \"https://n\"\n",
+        "carrier-pigeon",
+    );
+
+    // Script-level rules.
+    d.script("s.toml", "name = \"S\"\ncommand = [\"true\"]\n[[notify]]\non = [\"succeeded\", \"started\"]\nchannel = \"phone\"\n");
+    let loaded = load_scripts(&d.0);
+    assert_eq!(loaded.scripts["s"].notify[0].channel, "phone");
+    assert_error(
+        "name = \"x\"\ncommand = [\"true\"]\n[[notify]]\non = [\"boom\"]\nchannel = \"c\"\n",
+        "boom",
+    );
+}

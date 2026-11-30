@@ -131,6 +131,63 @@ API tokens: create personal tokens on the Profile page, or service tokens for CI
 `cue token create --service --name ci --scripts deploy --perms view,run`. Send them as
 `Authorization: Bearer cue_…`.
 
+## Results and artifacts
+
+Files a script writes to `$RUN_ARTIFACTS_DIR` are kept and downloadable from the run page. Images and text
+preview inline; HTML and SVG open sandboxed. **Share link** gives a 10-minute link that works without logging
+in. A script can also write `$RUN_RESULT_JSON`, which shows as a card above the output:
+
+```json
+{"summary": "Deployed 3 services", "status": "ok", "fields": {"version": "1.4.2"}, "links": [{"label": "Grafana", "url": "https://…"}]}
+```
+
+## Schedules
+
+Use **Schedule this** on a script's page, or define schedules in the script file:
+
+```toml
+[[schedules]]
+name = "nightly"
+when = "0 2 * * *"            # cron, @daily, "every 15m", or "at 2026-12-24T18:00"
+timezone = "Europe/Berlin"    # IANA name (needs tzdata), "UTC" or "+05:30"
+params = { env = "staging" }
+on_missed = "skip"            # or "run_once" if Cue was down at the time
+```
+
+User schedules run as their owner. Each time one fires, Cue checks the owner's permissions and the parameters
+again. If either check fails, Cue records a `skipped` run with the reason. Secret parameters can't be scheduled,
+because Cue never stores secrets.
+
+## Notifications
+
+```toml
+# server.toml
+[channels.ops]
+type = "webhook"                     # JSON, signed: X-Cue-Signature: sha256=HMAC(secret, body)
+url = "https://hooks.example.com/cue"
+secret_file = "webhook-secret"
+[channels.phone]
+type = "ntfy"                        # or "apprise" for email, Slack, Matrix, ...
+url = "https://ntfy.sh/my-cue-topic"
+
+[[notify]]
+on = ["failed", "timed_out", "lost"]
+channel = "ops"
+tags = ["prod"]                      # optional: only these tags / scripts
+```
+
+A script file can also have its own rules, e.g. `[[notify]] on = ["succeeded"] channel = "phone"`. Failed
+deliveries are retried after 1s, 5s and 30s. The Admin page shows recent deliveries. Sending to an `https://`
+URL needs a binary built with the `tls` feature; `just build` and the Docker image include it.
+
+## Operations
+
+- **Retention:** settings live in `server.toml` under `[retention]`.
+  - Defaults: runs are kept 90 days (at most 1000 per script), artifacts 30 days, audit events 365 days.
+  - Scripts can override the run limits with `retention = { keep_runs = 50 }`.
+  - Cleanup runs hourly. The Admin page shows disk usage and has a "Clean up now" button.
+- **Metrics:** Prometheus metrics at `/metrics`, off by default. Turn them on with `[metrics] enabled = true`, plus `token_file` to require a bearer token.
+
 ## Docker
 
 `cd deploy/compose && docker compose up -d --build` starts Cue behind Caddy, logging in through Authelia, with every secret

@@ -76,6 +76,70 @@ impl Runner {
         }
     }
 
+    /// Record a run that was never started (a schedule that couldn't fire),
+    /// so it shows up in history with the reason (DESIGN §11.1).
+    pub fn record_skipped(
+        &self,
+        script_id: &str,
+        script_name: &str,
+        user: &str,
+        trigger: &str,
+        params: serde_json::Value,
+        reason: &str,
+    ) -> Result<RunRow, String> {
+        let id = RunId::new();
+        let now = cue_core::now_ms();
+        let row = RunRow {
+            id,
+            script_id: script_id.into(),
+            script_name: script_name.into(),
+            config_hash: String::new(),
+            state: RunState::Skipped,
+            trigger: trigger.into(),
+            user: user.into(),
+            concurrency_key: None,
+            params,
+            display_argv: Vec::new(),
+            run_dir: self.runs_dir.join(id.to_string()),
+            created_at: now,
+            started_at: None,
+            ended_at: Some(now),
+            exit_code: None,
+            signal: None,
+            truncated: false,
+            error: Some(reason.into()),
+        };
+        self.store.insert_run(&row).map_err(|e| e.to_string())?;
+        self.emit(id);
+        Ok(row)
+    }
+
+    /// Store the script's `$RUN_RESULT_JSON`, if it wrote one (DESIGN §8.2).
+    /// The file lives in the run dir the server created, so the path is ours.
+    fn ingest_result(&self, row: &RunRow) {
+        use std::io::Read;
+        let path = self.runs_dir.join(row.id.to_string()).join("result.json");
+        let Ok(file) = std::fs::File::open(&path) else {
+            return;
+        };
+        // Read one byte past the cap so oversize files are detected, not truncated.
+        let mut bytes = Vec::new();
+        let cap = cue_core::result::MAX_RESULT_BYTES as u64 + 1;
+        if let Err(e) = file.take(cap).read_to_end(&mut bytes) {
+            let _ = self
+                .store
+                .set_result(row.id, None, Some(&format!("cannot read result: {e}")));
+            return;
+        }
+        let stored = match cue_core::result::parse_result(&bytes) {
+            Ok(v) => self.store.set_result(row.id, Some(&v), None),
+            Err(e) => self.store.set_result(row.id, None, Some(&e)),
+        };
+        if let Err(e) = stored {
+            warn!("run {}: storing result: {e}", row.id);
+        }
+    }
+
     fn emit(&self, id: RunId) {
         if let Ok(Some(row)) = self.store.get_run(id) {
             let _ = self.events.send(row);
@@ -282,6 +346,7 @@ impl Runner {
             if let Some(exit) = read_exit(&row.run_dir) {
                 if self.store.finish_run(row.id, &exit).unwrap_or(false) {
                     info!("run {} finished: {:?}", row.id, exit.state);
+                    self.ingest_result(&row);
                     self.emit(row.id);
                 }
                 changed = true;

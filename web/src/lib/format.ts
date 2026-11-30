@@ -84,3 +84,34 @@ export function oidcLoginHref(next: string): string {
 	const safe = safeNext(next);
 	return safe === '/' ? '/api/v1/auth/oidc/login' : `/api/v1/auth/oidc/login?next=${encodeURIComponent(safe)}`;
 }
+
+export function formatBytes(n: number): string {
+	if (n < 1024) return `${n} B`;
+	const units = ['KB', 'MB', 'GB', 'TB'];
+	let v = n / 1024;
+	let i = 0;
+	while (v >= 1024 && i < units.length - 1) {
+		v /= 1024;
+		i++;
+	}
+	return `${v.toFixed(1)} ${units[i]}`;
+}
+
+/** "schedule:file:backup:nightly" -> "schedule: nightly". */
+export function triggerLabel(trigger: string): string {
+	if (trigger === 'api') return 'API';
+	const file = /^schedule:file:[^:]+:(.+)$/.exec(trigger);
+	if (file) return `schedule: ${file[1]}`;
+	const user = /^schedule:user:(\d+)$/.exec(trigger);
+	if (user) return `schedule #${user[1]}`;
+	return trigger;
+}
+
+/** How to show an artifact inline. HTML and SVG can run script, so they only
+ * ever open in a new tab, where the server sandboxes them. */
+export function previewKind(mime: string): 'image' | 'text' | 'link' {
+	if (mime.startsWith('image/') && !mime.startsWith('image/svg')) return 'image';
+	if (mime.startsWith('text/plain') || mime.startsWith('text/csv') || mime.startsWith('text/markdown') || mime === 'application/json')
+		return 'text';
+	return 'link';
+}

@@ -1,18 +1,15 @@
-//! A minimal outbound HTTP/1.1 client for talking to the OIDC provider:
-//! hyper's client half over rustls (ring) with Mozilla roots plus an
-//! optional private CA. One connection per request, hard timeout, capped
-//! response size. `oidc` feature only.
+//! A minimal outbound HTTP/1.1 client (OIDC provider, notifications):
+//! hyper's client half, plus rustls (ring) with Mozilla roots and an
+//! optional private CA when built with the `tls` feature. One connection per
+//! request, hard timeout, capped response size.
 
 use std::path::Path;
-use std::sync::Arc;
 use std::time::Duration;
 
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Bytes;
 use hyper::{Method, Request};
 use hyper_util::rt::TokioIo;
-use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, ServerName};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 
@@ -20,6 +17,7 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_BODY: usize = 1024 * 1024;
 
 pub struct HttpClient {
+    #[cfg(feature = "tls")]
     tls: tokio_rustls::TlsConnector,
 }
 
@@ -75,35 +73,50 @@ fn parse_url(url: &str) -> Result<Target, String> {
     })
 }
 
+#[cfg(feature = "tls")]
+fn tls_connector(ca_file: Option<&Path>) -> Result<tokio_rustls::TlsConnector, String> {
+    use rustls::pki_types::CertificateDer;
+    use rustls::pki_types::pem::PemObject;
+    let mut roots = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    if let Some(path) = ca_file {
+        let certs: Vec<CertificateDer> = CertificateDer::pem_file_iter(path)
+            .map_err(|e| format!("ca_file {}: {e}", path.display()))?
+            .collect::<Result<_, _>>()
+            .map_err(|e| format!("ca_file {}: {e}", path.display()))?;
+        if certs.is_empty() {
+            return Err(format!("ca_file {}: no certificates found", path.display()));
+        }
+        for c in certs {
+            roots
+                .add(c)
+                .map_err(|e| format!("ca_file {}: {e}", path.display()))?;
+        }
+    }
+    let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| e.to_string())?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    Ok(tokio_rustls::TlsConnector::from(std::sync::Arc::new(
+        config,
+    )))
+}
+
 impl HttpClient {
     pub fn new(ca_file: Option<&Path>) -> Result<Self, String> {
-        let mut roots = rustls::RootCertStore {
-            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-        };
-        if let Some(path) = ca_file {
-            let certs: Vec<CertificateDer> = CertificateDer::pem_file_iter(path)
-                .map_err(|e| format!("ca_file {}: {e}", path.display()))?
-                .collect::<Result<_, _>>()
-                .map_err(|e| format!("ca_file {}: {e}", path.display()))?;
-            if certs.is_empty() {
-                return Err(format!("ca_file {}: no certificates found", path.display()));
-            }
-            for c in certs {
-                roots
-                    .add(c)
-                    .map_err(|e| format!("ca_file {}: {e}", path.display()))?;
-            }
+        #[cfg(feature = "tls")]
+        return Ok(Self {
+            tls: tls_connector(ca_file)?,
+        });
+        #[cfg(not(feature = "tls"))]
+        {
+            let _ = ca_file;
+            Ok(Self {})
         }
-        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| e.to_string())?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-        Ok(Self {
-            tls: tokio_rustls::TlsConnector::from(Arc::new(config)),
-        })
     }
 
     pub async fn get(
@@ -111,7 +124,10 @@ impl HttpClient {
         url: &str,
         authorization: Option<&str>,
     ) -> Result<(u16, Vec<u8>), String> {
-        self.request(Method::GET, url, authorization, None).await
+        let headers: Vec<(&str, String)> = authorization
+            .map(|a| vec![("authorization", a.to_string())])
+            .unwrap_or_default();
+        self.request(Method::GET, url, &headers, None).await
     }
 
     pub async fn post_form(
@@ -120,18 +136,41 @@ impl HttpClient {
         authorization: Option<&str>,
         body: &str,
     ) -> Result<(u16, Vec<u8>), String> {
-        self.request(Method::POST, url, authorization, Some(body.to_string()))
+        let mut headers = vec![(
+            "content-type",
+            "application/x-www-form-urlencoded".to_string(),
+        )];
+        if let Some(a) = authorization {
+            headers.push(("authorization", a.to_string()));
+        }
+        self.request(Method::POST, url, &headers, Some(body.as_bytes().to_vec()))
             .await
+    }
+
+    /// POST arbitrary bytes with the given headers (include content-type).
+    pub async fn post(
+        &self,
+        url: &str,
+        headers: &[(&str, String)],
+        body: Vec<u8>,
+    ) -> Result<(u16, Vec<u8>), String> {
+        self.request(Method::POST, url, headers, Some(body)).await
     }
 
     async fn request(
         &self,
         method: Method,
         url: &str,
-        authorization: Option<&str>,
-        body: Option<String>,
+        headers: &[(&str, String)],
+        body: Option<Vec<u8>>,
     ) -> Result<(u16, Vec<u8>), String> {
         let t = parse_url(url)?;
+        #[cfg(not(feature = "tls"))]
+        if t.https {
+            return Err(format!(
+                "{url}: this build of cue has no TLS support (rebuild with --features tls)"
+            ));
+        }
         let host_header = if (t.https && t.port == 443) || (!t.https && t.port == 80) {
             t.host.clone()
         } else if t.host.contains(':') {
@@ -145,11 +184,8 @@ impl HttpClient {
             .header("host", host_header)
             .header("user-agent", concat!("cue/", env!("CARGO_PKG_VERSION")))
             .header("accept", "application/json");
-        if let Some(a) = authorization {
-            req = req.header("authorization", a);
-        }
-        if body.is_some() {
-            req = req.header("content-type", "application/x-www-form-urlencoded");
+        for (k, v) in headers {
+            req = req.header(*k, v.as_str());
         }
         let req = req
             .body(Full::new(Bytes::from(body.unwrap_or_default())))
@@ -158,18 +194,18 @@ impl HttpClient {
             let tcp = TcpStream::connect((t.host.as_str(), t.port))
                 .await
                 .map_err(|e| format!("connect {}:{}: {e}", t.host, t.port))?;
+            #[cfg(feature = "tls")]
             if t.https {
-                let name = ServerName::try_from(t.host.clone())
+                let name = rustls::pki_types::ServerName::try_from(t.host.clone())
                     .map_err(|_| format!("invalid TLS server name {:?}", t.host))?;
                 let tls = self
                     .tls
                     .connect(name, tcp)
                     .await
                     .map_err(|e| format!("TLS with {}: {e}", t.host))?;
-                send(tls, req).await
-            } else {
-                send(tcp, req).await
+                return send(tls, req).await;
             }
+            send(tcp, req).await
         };
         tokio::time::timeout(TIMEOUT, fut)
             .await
@@ -221,7 +257,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tls"))]
 mod ca_tests {
     use super::HttpClient;
 

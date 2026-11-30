@@ -3,14 +3,19 @@
 
 pub mod api;
 mod api_auth;
+mod api_ops;
+pub mod artifacts;
 pub mod auth;
-#[cfg(feature = "oidc")]
 pub mod httpc;
 pub mod log;
+pub mod metrics;
+pub mod notify;
 #[cfg(feature = "oidc")]
 pub mod oidc;
 pub mod resolve;
+pub mod retention;
 pub mod runner;
+pub mod schedules;
 pub mod secret;
 pub mod store;
 mod web;
@@ -34,6 +39,12 @@ use crate::store::Store;
 
 pub struct AppState {
     pub config_dir: PathBuf,
+    pub data_dir: PathBuf,
+    pub retention: cue_core::config::RetentionConfig,
+    pub metrics: metrics::Metrics,
+    pub links: artifacts::LinkSigner,
+    pub notifier: Arc<notify::Notifier>,
+    pub metrics_cfg: cue_core::config::MetricsConfig,
     scripts: RwLock<Arc<Loaded>>,
     pub loaded_at: RwLock<i64>,
     pub store: Arc<Store>,
@@ -53,6 +64,32 @@ impl AppState {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
+    }
+
+    /// One retention pass with the current config (DESIGN §11.4).
+    pub fn prune_now(&self) -> Result<retention::PruneReport, store::DbError> {
+        let loaded = self.loaded();
+        let overrides = |id: &str| {
+            loaded
+                .scripts
+                .get(id)
+                .map(|s| s.retention)
+                .unwrap_or_default()
+        };
+        let report = retention::prune(
+            &self.store,
+            &self.runner.runs_dir,
+            &self.retention,
+            &overrides,
+            cue_core::now_ms(),
+        )?;
+        if report != retention::PruneReport::default() {
+            info!(
+                "retention: removed {} run(s), {} artifact dir(s), {} audit event(s)",
+                report.runs, report.artifact_dirs, report.audit
+            );
+        }
+        Ok(report)
     }
 
     pub fn reload(&self) {
@@ -77,6 +114,7 @@ impl AppState {
             loaded.scripts.len(),
             loaded.errors.len()
         );
+        self.metrics.record_reload(!loaded.errors.is_empty());
         *self.scripts.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(loaded);
         *self.loaded_at.write().unwrap_or_else(|p| p.into_inner()) = cue_core::now_ms();
     }
@@ -86,6 +124,8 @@ pub fn app(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/readyz", get(|| async { "ok" }))
+        .route("/metrics", get(api_ops::metrics))
+        .route("/a/{token}", get(api_ops::signed_artifact))
         .nest(
             "/api/v1",
             api::router().layer(axum::middleware::from_fn_with_state(
@@ -144,6 +184,17 @@ pub fn build_state(opts: &ServeOptions, cfg: &ServerConfig) -> Result<Arc<AppSta
     ));
     let state = Arc::new(AppState {
         config_dir: opts.config_dir.clone(),
+        data_dir: data_dir.clone(),
+        retention: cfg.retention.clone(),
+        metrics: metrics::Metrics::default(),
+        links: artifacts::LinkSigner::new(),
+        notifier: Arc::new(notify::Notifier::new(
+            cfg.channels.clone(),
+            cfg.notify.clone(),
+            cfg.public_url.clone(),
+            None,
+        )?),
+        metrics_cfg: cfg.metrics.clone(),
         scripts: RwLock::new(Arc::new(Loaded::default())),
         loaded_at: RwLock::new(0),
         store,
@@ -160,6 +211,65 @@ pub fn build_state(opts: &ServeOptions, cfg: &ServerConfig) -> Result<Arc<AppSta
 
 /// Background loops: run watcher (exits, lost runs, queue) and config reload.
 pub fn spawn_background(state: Arc<AppState>) {
+    // Scheduler: once a second (cron has minute resolution; `every` and `at`
+    // can be finer).
+    let st = state.clone();
+    tokio::spawn(async move {
+        loop {
+            schedules::tick(&st, cue_core::now_ms()).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    });
+    // Notifications: run events to channels (DESIGN §11.2).
+    let st = state.clone();
+    tokio::spawn(async move {
+        let mut events = st.runner.events.subscribe();
+        loop {
+            match events.recv().await {
+                Ok(row) => {
+                    if notify::event_for(&row).is_none() {
+                        continue;
+                    }
+                    let loaded = st.loaded();
+                    let script = loaded.scripts.get(&row.script_id);
+                    let rules = script.map(|s| s.notify.clone()).unwrap_or_default();
+                    let tags = script.map(|s| s.tags.clone()).unwrap_or_default();
+                    let result = if row.state.is_terminal() {
+                        st.store.run_result(row.id).ok().and_then(|r| r.0)
+                    } else {
+                        None
+                    };
+                    st.notifier.dispatch(&row, &rules, &tags, result);
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    warn!("notify: dropped {n} run event(s) under load");
+                }
+                Err(_) => return,
+            }
+        }
+    });
+    // Metrics: count runs as they finish.
+    let st = state.clone();
+    tokio::spawn(async move {
+        let mut events = st.runner.events.subscribe();
+        loop {
+            match events.recv().await {
+                Ok(row) if row.state.is_terminal() => {
+                    let state_name = serde_json::to_value(row.state)
+                        .ok()
+                        .and_then(|v| v.as_str().map(String::from))
+                        .unwrap_or_default();
+                    let duration = match (row.started_at, row.ended_at) {
+                        (Some(s), Some(e)) if e >= s => Some((e - s) as f64 / 1000.0),
+                        _ => None,
+                    };
+                    st.metrics.record_run(&row.script_id, &state_name, duration);
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(_) => return,
+            }
+        }
+    });
     let st = state.clone();
     tokio::spawn(async move {
         loop {
@@ -181,6 +291,16 @@ pub fn spawn_background(state: Arc<AppState>) {
             }
             if ticks.is_multiple_of(300) {
                 let _ = state.store.delete_expired_sessions(cue_core::now_ms());
+            }
+            // Retention: shortly after startup, then hourly.
+            if ticks == 30 || ticks.is_multiple_of(1800) {
+                let st = state.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Err(e) = st.prune_now() {
+                        warn!("retention failed: {e}");
+                    }
+                })
+                .await;
             }
         }
     });

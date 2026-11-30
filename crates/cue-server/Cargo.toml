@@ -20,17 +20,23 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 
-# OIDC login (off by default: `--features oidc`).
+# Outbound HTTP (notifications, OIDC): hyper's client half; plain http always.
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+# RustCrypto: SHA-256 for HMAC-signed webhooks (shares `digest` with argon2).
+sha2.workspace = true
+
+# HTTPS for outbound requests (`--features tls`, implied by `oidc`).
 rustls = { workspace = true, optional = true }
 tokio-rustls = { workspace = true, optional = true }
 webpki-roots = { workspace = true, optional = true }
 ring = { workspace = true, optional = true }
-hyper = { workspace = true, optional = true }
-hyper-util = { workspace = true, optional = true }
-http-body-util = { workspace = true, optional = true }
 
 [features]
-oidc = ["dep:rustls", "dep:tokio-rustls", "dep:webpki-roots", "dep:ring", "dep:hyper", "dep:hyper-util", "dep:http-body-util"]
+tls = ["dep:rustls", "dep:tokio-rustls", "dep:webpki-roots"]
+# OIDC login (off by default). ring provides SHA-256 for PKCE.
+oidc = ["tls", "dep:ring"]
 
 [dev-dependencies]
 tower = { version = "0.5", default-features = false, features = ["util"] }
