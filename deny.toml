@@ -1,0 +1,34 @@
+# cargo-deny config (DESIGN §20). Run: cargo deny check
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+
+[licenses]
+version = 2
+allow = ["MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "Unicode-3.0", "BSD-3-Clause", "ISC", "Zlib"]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Internal workspace crates are path deps and never published.
+allow-wildcard-paths = true
+# Heavy convenience crates we deliberately replaced. Re-adding needs a DESIGN §20 justification.
+deny = [
+  { name = "clap" },
+  { name = "rust-embed" },
+  { name = "tracing-subscriber" },
+  { name = "sqlx" },
+  { name = "reqwest" },
+  { name = "openssl" },
+  { name = "openssl-sys" },
+  { name = "proptest" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

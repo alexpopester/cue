@@ -1,0 +1,563 @@
+//! REST API v1 (DESIGN §12). Errors are RFC 9457 problem+json.
+
+use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use cue_core::config::{ParamKind, Script, Source};
+use cue_core::ids::RunId;
+use cue_core::run::RunState;
+use cue_core::spec::{self, FrameReader, Stream};
+use serde::Deserialize;
+use serde_json::{Value as J, json};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::sync::mpsc;
+
+use crate::AppState;
+use crate::resolve::render_launch;
+use crate::runner::{StopError, SubmitError};
+use crate::store::{RunFilter, RunRow};
+
+pub const OPENAPI: &str = include_str!("../../../docs/openapi.json");
+
+pub fn router() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/", get(index))
+        .route("/openapi.json", get(openapi))
+        .route("/scripts", get(list_scripts))
+        .route("/scripts/{id}", get(get_script))
+        .route("/scripts/{id}/resolve", post(resolve))
+        .route("/runs", get(list_runs).post(create_run))
+        .route("/runs/{id}", get(get_run))
+        .route("/runs/{id}/stop", post(stop_run))
+        .route("/runs/{id}/kill", post(kill_run))
+        .route("/runs/{id}/output", get(run_output))
+        .route("/events", get(events))
+        .route("/admin/config", get(config_status))
+        .fallback(|| async { problem(StatusCode::NOT_FOUND, "Not found", "no such API route") })
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/// Boxed so `Result<_, ApiError>` stays small.
+pub struct ApiError(Box<Response>);
+
+impl From<Response> for ApiError {
+    fn from(r: Response) -> Self {
+        Self(Box::new(r))
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        *self.0
+    }
+}
+
+fn problem_with(status: StatusCode, title: &str, detail: &str, extra: Option<J>) -> Response {
+    let mut body = json!({ "type": "about:blank", "title": title, "status": status.as_u16(), "detail": detail });
+    if let (Some(J::Object(extra)), J::Object(b)) = (extra, &mut body) {
+        b.extend(extra);
+    }
+    (
+        status,
+        [(header::CONTENT_TYPE, "application/problem+json")],
+        body.to_string(),
+    )
+        .into_response()
+}
+
+fn problem(status: StatusCode, title: &str, detail: &str) -> Response {
+    problem_with(status, title, detail, None)
+}
+
+fn not_found(what: &str) -> ApiError {
+    ApiError::from(problem(
+        StatusCode::NOT_FOUND,
+        "Not found",
+        &format!("{what} not found"),
+    ))
+}
+
+fn internal(e: impl std::fmt::Display) -> ApiError {
+    crate::warn!("internal error: {e}");
+    ApiError::from(problem(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Internal error",
+        "see server log",
+    ))
+}
+
+type ApiResult<T> = Result<T, ApiError>;
+
+fn json_resp(status: StatusCode, v: J) -> Response {
+    (
+        status,
+        [(header::CONTENT_TYPE, "application/json")],
+        v.to_string(),
+    )
+        .into_response()
+}
+
+fn ok(v: J) -> ApiResult<Response> {
+    Ok(json_resp(StatusCode::OK, v))
+}
+
+fn parse_body<T: for<'de> Deserialize<'de>>(body: &Bytes) -> ApiResult<T> {
+    let src = if body.is_empty() {
+        &b"{}"[..]
+    } else {
+        &body[..]
+    };
+    serde_json::from_slice(src).map_err(|e| {
+        ApiError::from(problem(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Invalid request body",
+            &e.to_string(),
+        ))
+    })
+}
+
+fn parse_run_id(s: &str) -> ApiResult<RunId> {
+    s.parse().map_err(|_| not_found("run"))
+}
+
+// ---------------------------------------------------------------------------
+// Views
+// ---------------------------------------------------------------------------
+
+fn script_summary(s: &Script) -> J {
+    json!({ "id": s.id, "name": s.name, "description": s.description, "tags": s.tags, "group": s.group })
+}
+
+fn param_view(p: &cue_core::config::Param) -> J {
+    // Type-specific constraints, minus `options` (sources are resolved server-side).
+    let mut v = serde_json::to_value(&p.kind).unwrap_or(json!({}));
+    if let J::Object(m) = &mut v {
+        m.remove("options");
+        m.insert("name".into(), json!(p.name));
+        m.insert("label".into(), json!(p.label));
+        m.insert("description".into(), json!(p.description));
+        m.insert("required".into(), json!(p.required));
+        m.insert("group".into(), json!(p.group));
+        let default = if p.kind == ParamKind::Secret {
+            J::Null
+        } else {
+            p.default.as_ref().map(|d| d.to_json()).unwrap_or(J::Null)
+        };
+        m.insert("default".into(), default);
+        m.insert(
+            "visible_if".into(),
+            serde_json::to_value(&p.visible_if).unwrap_or(J::Null),
+        );
+        m.insert("depends_on".into(), json!(p.deps));
+        m.insert(
+            "dynamic".into(),
+            json!(p.source.as_ref().is_some_and(Source::is_dynamic)),
+        );
+        if let Some(Source::Static(opts)) = &p.source {
+            m.insert("options".into(), json!(opts));
+        }
+    }
+    v
+}
+
+fn script_detail(s: &Script) -> J {
+    let params: Vec<J> = s.params.iter().map(param_view).collect();
+    let mut v = script_summary(s);
+    if let J::Object(m) = &mut v {
+        m.insert("hash".into(), json!(s.hash));
+        m.insert(
+            "timeout_ms".into(),
+            json!(s.timeout.map(|d| d.as_millis() as u64)),
+        );
+        m.insert("max_concurrent".into(), json!(s.max_concurrent));
+        m.insert("params".into(), json!(params));
+    }
+    v
+}
+
+fn run_view(r: &RunRow) -> J {
+    serde_json::to_value(r).unwrap_or(J::Null)
+}
+
+// ---------------------------------------------------------------------------
+// Handlers
+// ---------------------------------------------------------------------------
+
+async fn index() -> ApiResult<Response> {
+    ok(json!({
+        "name": "cue",
+        "version": env!("CARGO_PKG_VERSION"),
+        "runner_protocol": cue_core::RUNNER_PROTOCOL_VERSION,
+    }))
+}
+
+async fn openapi() -> Response {
+    ([(header::CONTENT_TYPE, "application/json")], OPENAPI).into_response()
+}
+
+async fn list_scripts(State(st): State<Arc<AppState>>) -> ApiResult<Response> {
+    let loaded = st.loaded();
+    let items: Vec<J> = loaded.scripts.values().map(|s| script_summary(s)).collect();
+    ok(json!({ "items": items }))
+}
+
+async fn get_script(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let loaded = st.loaded();
+    let s = loaded.scripts.get(&id).ok_or_else(|| not_found("script"))?;
+    ok(script_detail(s))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResolveReq {
+    #[serde(default)]
+    values: serde_json::Map<String, J>,
+}
+
+async fn resolve(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let req: ResolveReq = parse_body(&body)?;
+    let script = st
+        .loaded()
+        .scripts
+        .get(&id)
+        .cloned()
+        .ok_or_else(|| not_found("script"))?;
+    let r = st.resolver.resolve(&script, &req.values).await;
+    ok(serde_json::to_value(&r).map_err(internal)?)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateRun {
+    script: String,
+    #[serde(default)]
+    params: serde_json::Map<String, J>,
+}
+
+async fn create_run(State(st): State<Arc<AppState>>, body: Bytes) -> ApiResult<Response> {
+    let req: CreateRun = parse_body(&body)?;
+    let loaded = st.loaded();
+    let script = loaded
+        .scripts
+        .get(&req.script)
+        .cloned()
+        .ok_or_else(|| not_found("script"))?;
+    let unknown: Vec<&String> = req
+        .params
+        .keys()
+        .filter(|k| script.param(k).is_none())
+        .collect();
+    if !unknown.is_empty() {
+        let errors: BTreeMap<&String, &str> = unknown
+            .into_iter()
+            .map(|k| (k, "unknown parameter"))
+            .collect();
+        return Err(ApiError::from(problem_with(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Invalid parameters",
+            "one or more parameters are invalid",
+            Some(json!({ "errors": errors })),
+        )));
+    }
+    // Always re-resolve server-side: the client's view is never trusted.
+    let res = st.resolver.resolve(&script, &req.params).await;
+    if !res.errors.is_empty() {
+        return Err(ApiError::from(problem_with(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Invalid parameters",
+            "one or more parameters are invalid",
+            Some(json!({ "errors": res.errors })),
+        )));
+    }
+    let launch = render_launch(&script, &res.values).map_err(|e| {
+        ApiError::from(problem(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Cannot build command",
+            &e,
+        ))
+    })?;
+    match st
+        .runner
+        .submit(&script, launch, "anonymous", "manual", &loaded)
+        .await
+    {
+        Ok(row) => Ok(json_resp(StatusCode::CREATED, run_view(&row))),
+        Err(SubmitError::LimitReached(msg)) => Err(ApiError::from(problem(
+            StatusCode::CONFLICT,
+            "Concurrency limit reached",
+            &msg,
+        ))),
+        Err(SubmitError::Io(e)) => Err(internal(e)),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct ListQuery {
+    script: Option<String>,
+    state: Option<String>,
+    q: Option<String>,
+    cursor: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn list_runs(
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<ListQuery>,
+) -> ApiResult<Response> {
+    let state = match q.state.as_deref() {
+        None | Some("") => None,
+        Some(s) => Some(serde_json::from_value::<RunState>(json!(s)).map_err(|_| {
+            ApiError::from(problem(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Invalid filter",
+                &format!("unknown state {s:?}"),
+            ))
+        })?),
+    };
+    let page = st
+        .store
+        .list_runs(&RunFilter {
+            script: q.script.filter(|s| !s.is_empty()),
+            state,
+            q: q.q.filter(|s| !s.is_empty()),
+            cursor: q.cursor.filter(|s| !s.is_empty()),
+            limit: q.limit.unwrap_or(50),
+        })
+        .map_err(internal)?;
+    let items: Vec<J> = page.items.iter().map(run_view).collect();
+    ok(json!({ "items": items, "next_cursor": page.next_cursor }))
+}
+
+async fn get_run(State(st): State<Arc<AppState>>, Path(id): Path<String>) -> ApiResult<Response> {
+    let id = parse_run_id(&id)?;
+    let row = st
+        .store
+        .get_run(id)
+        .map_err(internal)?
+        .ok_or_else(|| not_found("run"))?;
+    ok(run_view(&row))
+}
+
+async fn stop_impl(st: Arc<AppState>, id: String, kill: bool) -> ApiResult<Response> {
+    let id = parse_run_id(&id)?;
+    match st.runner.stop(id, kill).await {
+        Ok(row) => Ok(json_resp(StatusCode::ACCEPTED, run_view(&row))),
+        Err(StopError::NotFound) => Err(not_found("run")),
+        Err(StopError::Conflict(m)) => Err(ApiError::from(problem(
+            StatusCode::CONFLICT,
+            "Cannot stop run",
+            &m,
+        ))),
+        Err(StopError::Io(e)) => Err(internal(e)),
+    }
+}
+
+async fn stop_run(State(st): State<Arc<AppState>>, Path(id): Path<String>) -> ApiResult<Response> {
+    stop_impl(st, id, false).await
+}
+
+async fn kill_run(State(st): State<Arc<AppState>>, Path(id): Path<String>) -> ApiResult<Response> {
+    stop_impl(st, id, true).await
+}
+
+async fn config_status(State(st): State<Arc<AppState>>) -> ApiResult<Response> {
+    let loaded = st.loaded();
+    ok(json!({
+        "scripts": loaded.scripts.len(),
+        "errors": loaded.errors,
+        "loaded_at": *st.loaded_at.read().unwrap_or_else(|p| p.into_inner()),
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Streaming
+// ---------------------------------------------------------------------------
+
+/// mpsc receiver as a `Stream` (avoids a tokio-stream dependency).
+struct RxStream<T>(mpsc::Receiver<T>);
+
+impl<T> futures_core::Stream for RxStream<T> {
+    type Item = T;
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<T>> {
+        self.0.poll_recv(cx)
+    }
+}
+
+fn wants_sse(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("text/event-stream"))
+}
+
+#[derive(Deserialize, Default)]
+struct OutputQuery {
+    from: Option<u64>,
+}
+
+async fn run_output(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(q): Query<OutputQuery>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let id = parse_run_id(&id)?;
+    let row = st
+        .store
+        .get_run(id)
+        .map_err(internal)?
+        .ok_or_else(|| not_found("run"))?;
+    if !wants_sse(&headers) {
+        let text = tokio::fs::read(row.run_dir.join(spec::LOG))
+            .await
+            .unwrap_or_default();
+        return Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response());
+    }
+    let from = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse().ok())
+        .or(q.from)
+        .unwrap_or(0);
+    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(64);
+    tokio::spawn(stream_output(st, row, from, tx));
+    Ok(Sse::new(RxStream(rx))
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+        .into_response())
+}
+
+/// Decodes UTF-8 across frame boundaries, holding back incomplete sequences.
+#[derive(Default)]
+struct Utf8Carry(Vec<u8>);
+
+impl Utf8Carry {
+    fn decode(&mut self, data: &[u8]) -> String {
+        self.0.extend_from_slice(data);
+        match std::str::from_utf8(&self.0) {
+            Ok(s) => {
+                let s = s.to_string();
+                self.0.clear();
+                s
+            }
+            Err(e) if e.error_len().is_none() => {
+                let valid = e.valid_up_to();
+                let s = String::from_utf8_lossy(&self.0[..valid]).into_owned();
+                self.0.drain(..valid);
+                s
+            }
+            Err(_) => {
+                let s = String::from_utf8_lossy(&self.0).into_owned();
+                self.0.clear();
+                s
+            }
+        }
+    }
+}
+
+/// Tail `output.frames` from `from`, then send `end` once the run is terminal.
+async fn stream_output(
+    st: Arc<AppState>,
+    row: RunRow,
+    from: u64,
+    tx: mpsc::Sender<Result<Event, Infallible>>,
+) {
+    let path = row.run_dir.join(spec::FRAMES);
+    let mut reader = FrameReader::new();
+    let mut pos: u64 = 0;
+    let mut carry: [Utf8Carry; 4] = Default::default();
+    let mut buf = Vec::new();
+    loop {
+        let terminal = st
+            .store
+            .get_run(row.id)
+            .ok()
+            .flatten()
+            .filter(|r| r.state.is_terminal());
+        // Read whatever is new (also once more after the run became terminal).
+        buf.clear();
+        if let Ok(mut f) = tokio::fs::File::open(&path).await
+            && f.seek(std::io::SeekFrom::Start(pos)).await.is_ok()
+        {
+            let _ = f.read_to_end(&mut buf).await;
+        }
+        pos += buf.len() as u64;
+        for frame in reader.feed(&buf) {
+            let Some(frame) = frame.from_offset(from) else {
+                continue;
+            };
+            let idx = match frame.stream {
+                Stream::Stdout => 0,
+                Stream::Stderr => 1,
+                Stream::Pty => 2,
+                Stream::System => 3,
+            };
+            let text = carry[idx].decode(&frame.data);
+            let data = json!({ "s": frame.stream, "t": text, "ts": frame.ts_us }).to_string();
+            let ev = Event::default()
+                .event("output")
+                .id(frame.end().to_string())
+                .data(data);
+            if tx.send(Ok(ev)).await.is_err() {
+                return;
+            }
+        }
+        if let Some(done) = terminal {
+            let _ = tx
+                .send(Ok(Event::default()
+                    .event("end")
+                    .data(run_view(&done).to_string())))
+                .await;
+            return;
+        }
+        if buf.is_empty() {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                _ = tx.closed() => return,
+            }
+        }
+    }
+}
+
+async fn events(State(st): State<Arc<AppState>>) -> Response {
+    let mut sub = st.runner.events.subscribe();
+    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(64);
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                msg = sub.recv() => match msg {
+                    Ok(row) => {
+                        let ev = Event::default().event("run").data(run_view(&row).to_string());
+                        if tx.send(Ok(ev)).await.is_err() { return; }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => return,
+                },
+                _ = tx.closed() => return,
+            }
+        }
+    });
+    Sse::new(RxStream(rx))
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+        .into_response()
+}

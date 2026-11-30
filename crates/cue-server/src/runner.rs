@@ -1,0 +1,400 @@
+//! In-process runner (DESIGN §4.3): queue, concurrency limits, supervisor
+//! launch, the watch loop that turns run dirs into DB state, and stop/kill.
+//!
+//! All coordination goes through the run dir and SQLite, so the same code
+//! path handles runs started by this process and runs adopted after a
+//! restart.
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use cue_core::config::{Loaded, OnLimit, Script};
+use cue_core::ids::RunId;
+use cue_core::run::RunState;
+use cue_core::spec::{self, ExitInfo, RunMeta, SupervisorSpec};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{Mutex, broadcast};
+
+use crate::resolve::Launch;
+use crate::store::{RunRow, Store};
+use crate::{info, warn};
+
+/// How long a launched run may go without a pid file before it is lost.
+const PID_GRACE_MS: i64 = 15_000;
+
+#[derive(Debug)]
+pub enum SubmitError {
+    LimitReached(String),
+    Io(String),
+}
+
+#[derive(Debug)]
+pub enum StopError {
+    NotFound,
+    Conflict(String),
+    Io(String),
+}
+
+pub struct Runner {
+    pub store: Arc<Store>,
+    pub runs_dir: PathBuf,
+    pub supervisor_exe: PathBuf,
+    pub max_concurrent: u32,
+    pub events: broadcast::Sender<RunRow>,
+    pump_lock: Mutex<()>,
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut f = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)?;
+    f.write_all(bytes)
+}
+
+impl Runner {
+    pub fn new(
+        store: Arc<Store>,
+        runs_dir: PathBuf,
+        supervisor_exe: PathBuf,
+        max_concurrent: u32,
+    ) -> Self {
+        let (events, _) = broadcast::channel(256);
+        Self {
+            store,
+            runs_dir,
+            supervisor_exe,
+            max_concurrent,
+            events,
+            pump_lock: Mutex::new(()),
+        }
+    }
+
+    fn emit(&self, id: RunId) {
+        if let Ok(Some(row)) = self.store.get_run(id) {
+            let _ = self.events.send(row);
+        }
+    }
+
+    fn active_count(&self, script_id: &str) -> usize {
+        let count = |s| {
+            self.store
+                .runs_in_state(s)
+                .unwrap_or_default()
+                .iter()
+                .filter(|r| r.script_id == script_id)
+                .count()
+        };
+        count(RunState::Running) + count(RunState::Queued)
+    }
+
+    /// Create the run dir and DB row, then try to start it.
+    pub async fn submit(
+        &self,
+        script: &Script,
+        launch: Launch,
+        user: &str,
+        trigger: &str,
+        loaded: &Loaded,
+    ) -> Result<RunRow, SubmitError> {
+        if script.on_limit == OnLimit::Reject
+            && let Some(max) = script.max_concurrent
+            && self.active_count(script.id.as_str()) >= max as usize
+        {
+            return Err(SubmitError::LimitReached(format!(
+                "{} already has {max} active run(s) and on_limit = \"reject\"",
+                script.id
+            )));
+        }
+
+        let id = RunId::new();
+        let dir = self.runs_dir.join(id.to_string());
+        let io = |e: std::io::Error| SubmitError::Io(e.to_string());
+        std::fs::create_dir_all(dir.join(spec::ARTIFACTS)).map_err(io)?;
+
+        let meta = RunMeta {
+            run_id: id,
+            script_id: script.id.to_string(),
+            script_name: script.name.clone(),
+            config_hash: script.hash.clone(),
+            display_argv: launch.display_argv.clone(),
+            cwd: script.cwd.clone(),
+            user: user.into(),
+            created_at: cue_core::now_ms(),
+        };
+        std::fs::write(
+            dir.join(spec::META),
+            serde_json::to_vec_pretty(&meta).unwrap_or_default(),
+        )
+        .map_err(io)?;
+        write_private(
+            &dir.join(spec::PARAMS),
+            launch.params_json.to_string().as_bytes(),
+        )
+        .map_err(io)?;
+
+        let mut env: BTreeMap<String, String> = launch.env;
+        let path = |p: &str| dir.join(p).to_string_lossy().into_owned();
+        env.insert("RUN_ID".into(), id.to_string());
+        env.insert("RUN_PARAMS_JSON".into(), path(spec::PARAMS));
+        env.insert("RUN_ARTIFACTS_DIR".into(), path(spec::ARTIFACTS));
+        env.insert("RUN_RESULT_JSON".into(), path("result.json"));
+        env.insert("CUE_USER".into(), user.into());
+        env.insert("CUE_TRIGGER".into(), trigger.into());
+        let sup = SupervisorSpec {
+            argv: launch.argv,
+            env,
+            cwd: script.cwd.clone(),
+            timeout_ms: script.timeout.map(|d| d.as_millis() as u64),
+            stop_grace_ms: script.stop_grace.as_millis() as u64,
+            max_output: script.max_output,
+            mask: launch.mask,
+        };
+        write_private(
+            &dir.join(spec::SPEC),
+            &serde_json::to_vec(&sup).unwrap_or_default(),
+        )
+        .map_err(io)?;
+
+        let row = RunRow {
+            id,
+            script_id: script.id.to_string(),
+            script_name: script.name.clone(),
+            config_hash: script.hash.clone(),
+            state: RunState::Queued,
+            trigger: trigger.into(),
+            user: user.into(),
+            concurrency_key: launch.concurrency_key,
+            params: launch.display_params,
+            display_argv: launch.display_argv,
+            run_dir: dir,
+            created_at: meta.created_at,
+            started_at: None,
+            ended_at: None,
+            exit_code: None,
+            signal: None,
+            truncated: false,
+            error: None,
+        };
+        self.store
+            .insert_run(&row)
+            .map_err(|e| SubmitError::Io(e.to_string()))?;
+        info!("run {id} queued for {}", script.id);
+        self.emit(id);
+        self.pump(loaded).await;
+        Ok(self.store.get_run(id).ok().flatten().unwrap_or(row))
+    }
+
+    /// Start as many queued runs as limits allow, FIFO.
+    pub async fn pump(&self, loaded: &Loaded) {
+        let _guard = self.pump_lock.lock().await;
+        let mut running = self
+            .store
+            .runs_in_state(RunState::Running)
+            .unwrap_or_default();
+        for q in self
+            .store
+            .runs_in_state(RunState::Queued)
+            .unwrap_or_default()
+        {
+            if running.len() >= self.max_concurrent as usize {
+                break;
+            }
+            let same_script = running
+                .iter()
+                .filter(|r| r.script_id == q.script_id)
+                .count();
+            let limit = loaded
+                .scripts
+                .get(&q.script_id)
+                .and_then(|s| s.max_concurrent);
+            if limit.is_some_and(|l| same_script >= l as usize) {
+                continue;
+            }
+            if q.concurrency_key.is_some()
+                && running
+                    .iter()
+                    .any(|r| r.script_id == q.script_id && r.concurrency_key == q.concurrency_key)
+            {
+                continue;
+            }
+            if self.launch(&q).await {
+                running.push(q);
+            }
+        }
+    }
+
+    async fn launch(&self, row: &RunRow) -> bool {
+        let spawned = tokio::process::Command::new(&self.supervisor_exe)
+            .arg("supervise")
+            .arg(&row.run_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(false)
+            .spawn();
+        match spawned {
+            Ok(mut child) => {
+                let _ = self.store.mark_running(row.id, cue_core::now_ms());
+                // Reap the supervisor when it exits; the watcher reads exit.json.
+                tokio::spawn(async move {
+                    let _ = child.wait().await;
+                });
+                info!("run {} started", row.id);
+                self.emit(row.id);
+                true
+            }
+            Err(e) => {
+                warn!("run {}: cannot start supervisor: {e}", row.id);
+                let now = cue_core::now_ms();
+                let _ = self.store.finish_run(
+                    row.id,
+                    &ExitInfo {
+                        state: RunState::Failed,
+                        exit_code: None,
+                        signal: None,
+                        started_at: now,
+                        ended_at: now,
+                        truncated: false,
+                        error: Some(format!("cannot start supervisor: {e}")),
+                    },
+                );
+                self.emit(row.id);
+                false
+            }
+        }
+    }
+
+    /// One pass over running runs: record exits and detect lost supervisors.
+    pub async fn watch_once(&self, loaded: &Loaded) {
+        let mut changed = false;
+        for row in self
+            .store
+            .runs_in_state(RunState::Running)
+            .unwrap_or_default()
+        {
+            if let Some(exit) = read_exit(&row.run_dir) {
+                if self.store.finish_run(row.id, &exit).unwrap_or(false) {
+                    info!("run {} finished: {:?}", row.id, exit.state);
+                    self.emit(row.id);
+                }
+                changed = true;
+                continue;
+            }
+            let pid = std::fs::read_to_string(row.run_dir.join(spec::PID))
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok());
+            let alive = match pid {
+                Some(pid) => supervisor_alive(pid),
+                None => {
+                    cue_core::now_ms() - row.started_at.unwrap_or(row.created_at) < PID_GRACE_MS
+                }
+            };
+            if !alive && read_exit(&row.run_dir).is_none() {
+                let exit = ExitInfo {
+                    state: RunState::Lost,
+                    exit_code: None,
+                    signal: None,
+                    started_at: row.started_at.unwrap_or(0),
+                    ended_at: cue_core::now_ms(),
+                    truncated: false,
+                    error: Some("supervisor exited without recording a result".into()),
+                };
+                if self.store.finish_run(row.id, &exit).unwrap_or(false) {
+                    warn!("run {} lost", row.id);
+                    self.emit(row.id);
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            self.pump(loaded).await;
+        }
+    }
+
+    pub async fn stop(&self, id: RunId, kill: bool) -> Result<RunRow, StopError> {
+        let row = self
+            .store
+            .get_run(id)
+            .map_err(|e| StopError::Io(e.to_string()))?
+            .ok_or(StopError::NotFound)?;
+        match row.state {
+            RunState::Queued | RunState::Pending => {
+                let now = cue_core::now_ms();
+                let exit = ExitInfo {
+                    state: RunState::Cancelled,
+                    exit_code: None,
+                    signal: None,
+                    started_at: 0,
+                    ended_at: now,
+                    truncated: false,
+                    error: None,
+                };
+                self.store
+                    .finish_run(id, &exit)
+                    .map_err(|e| StopError::Io(e.to_string()))?;
+                let _ = std::fs::remove_file(row.run_dir.join(spec::SPEC));
+                let _ = std::fs::remove_file(row.run_dir.join(spec::PARAMS));
+                self.emit(id);
+            }
+            RunState::Running | RunState::Starting => {
+                let cmd = if kill {
+                    "{\"cmd\":\"kill\"}\n"
+                } else {
+                    "{\"cmd\":\"stop\"}\n"
+                };
+                control(&spec::socket_path(&row.run_dir), cmd)
+                    .await
+                    .map_err(|e| {
+                        StopError::Conflict(format!(
+                            "cannot reach the run's supervisor ({e}); it may be finishing"
+                        ))
+                    })?;
+            }
+            s => {
+                return Err(StopError::Conflict(format!(
+                    "run is already {}",
+                    serde_json::to_value(s).unwrap_or_default()
+                )));
+            }
+        }
+        self.store
+            .get_run(id)
+            .map_err(|e| StopError::Io(e.to_string()))?
+            .ok_or(StopError::NotFound)
+    }
+}
+
+pub fn read_exit(dir: &Path) -> Option<ExitInfo> {
+    serde_json::from_slice(&std::fs::read(dir.join(spec::EXIT)).ok()?).ok()
+}
+
+fn supervisor_alive(pid: i32) -> bool {
+    rustix::process::Pid::from_raw(pid)
+        .is_some_and(|p| rustix::process::test_kill_process(p).is_ok())
+}
+
+async fn control(sock: &Path, line: &str) -> std::io::Result<String> {
+    let stream = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::net::UnixStream::connect(sock),
+    )
+    .await
+    .map_err(|_| std::io::Error::other("timeout"))??;
+    let (r, mut w) = stream.into_split();
+    w.write_all(line.as_bytes()).await?;
+    let mut reply = String::new();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        BufReader::new(r).read_line(&mut reply),
+    )
+    .await
+    .map_err(|_| std::io::Error::other("timeout"))??;
+    Ok(reply)
+}

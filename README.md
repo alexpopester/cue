@@ -1,0 +1,83 @@
+# cue
+
+A self-hosted web UI and API for your scripts. Describe a script and its
+parameters in a TOML file, and Cue gives it a form, live output, history,
+stop/kill, concurrency limits and a versioned REST API. Scripts run under
+their own detached supervisor, so **restarting or upgrading Cue never kills a
+running script**.
+
+> **Status:** pre-alpha. The MVP (build-plan phases 0–4) works: config and
+> validation, runs, the API and the web UI. Auth is next. See
+> [DESIGN.md §19](docs/DESIGN.md#19-build-plan) and [§22](docs/DESIGN.md#22-implementation-notes-mvp-2026-11-30).
+
+## Quick start
+
+```sh
+nix develop            # or install Rust ≥ 1.88, Node ≥ 22.18 and pnpm yourself
+just build             # builds web/ then target/release/cue with the UI embedded
+./target/release/cue serve --config examples/config
+# open http://127.0.0.1:7070
+```
+
+## Defining a script
+
+```toml
+# <config>/scripts/deploy.toml  →  script id "deploy"
+name = "Deploy"
+command = ["./deploy.sh", "--env", "{env}", "{?dry_run:--dry-run}", "{services...}"]
+env = { DEPLOY_TOKEN = "{token}" }
+timeout = "30m"
+concurrency_key = "{env}"          # one deploy per environment at a time
+
+[[params]]
+name = "env"
+type = "choice"
+options = ["staging", "prod"]
+required = true
+
+[[params]]
+name = "services"
+type = "multi_choice"
+options = { command = ["./list-services.sh", "{env}"], ttl = "60s" }
+
+[[params]]
+name = "dry_run"
+type = "bool"
+default = true
+
+[[params]]
+name = "token"
+type = "secret"                    # masked in output, history and the API; never written to disk
+visible_if = { env = "prod" }
+```
+
+- `{x}` is always exactly one argument. It is never split or passed through a shell.
+- `{x...}` expands a list into several arguments.
+- `{?x:text}` includes `text` only when `x` is set or true.
+- Every run also gets `$RUN_ID`, `$RUN_PARAMS_JSON` (all values as JSON) and `$RUN_ARTIFACTS_DIR`.
+
+Check config in CI with `cue validate --config <dir>` (exit code 1 on errors, `--json` available).
+
+## API
+
+`/api/v1`. The spec is in [docs/openapi.json](docs/openapi.json) and served at `/api/v1/openapi.json`.
+
+```sh
+curl -X POST localhost:7070/api/v1/runs -d '{"script":"deploy","params":{"env":"staging"}}'
+curl -N -H 'Accept: text/event-stream' localhost:7070/api/v1/runs/<id>/output   # live, resumable
+```
+
+## Development
+
+```sh
+just check             # fmt, clippy -D warnings, all Rust tests, web check + tests
+just dev-server        # API on :7070 with the example config
+just dev-web           # Vite dev server, /api proxied to :7070
+```
+
+Supply-chain policy: [DESIGN.md §20](docs/DESIGN.md#20-dependency-policy-supply-chain).
+Read it before adding a dependency.
+
+## License
+
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

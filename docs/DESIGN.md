@@ -1,0 +1,697 @@
+# Cue — Design Document
+
+> Status: **Draft v0.1** · 2026-11-29
+> Cue is a self-hosted web UI and API for running scripts: define a script and its parameters in a file, and Cue gives it a form, access control, live output, history, artifacts, schedules and an API.
+> It is a clean-break redesign inspired by [bugy/script-server](https://github.com/bugy/script-server). It does not share code with it and is not API- or config-compatible with it.
+
+---
+
+## 1. Goals and non-goals
+
+### Goals
+- **Single binary, zero-config start.** `cue serve` with a directory of script definitions gives you a working instance.
+- **Runs survive the server.** Restarting or upgrading the server never kills or orphans a running script.
+- **Config as code.** Script definitions, access grants and file-defined schedules live in reviewable TOML files, and `cue validate` checks them in CI.
+- **A designed API, not a UI backend.** A versioned REST API with an OpenAPI spec, usable on its own from CI, other services or the CLI.
+- **Predictable execution.** The exact argv is visible before a run starts. Parameters are never split or passed through a shell unless the script opts in.
+- **Secure by default.** Access is denied unless granted, secrets are masked before output reaches disk, and the server refuses to run without auth on a public interface.
+
+### Non-goals for v1
+These are deferred, with the extension points noted:
+
+| Deferred | Extension point kept in v1 |
+|---|---|
+| Remote runners | Server↔runner protocol trait (§4.3) |
+| Postgres, HA, multiple server processes | Repository trait over storage (§9) |
+| Windows runner | `Platform` trait in supervisor (§4.2) |
+| Approval gates | `pending` run state (§7.1) |
+| UI editing of script definitions | File-backed config with stable IDs (§5) |
+| `http` value sources | `Source` enum (§6.3) |
+| LDAP, TOTP, IdP-issued bearer tokens | Auth `Mode` / token verifier traits (§10) |
+| script-server config import | — |
+| Multi-tenancy (orgs/workspaces) | — |
+
+### Platforms
+The runner supports **Linux and macOS** (POSIX). The server, API and UI are platform-neutral.
+
+---
+
+## 2. Glossary
+
+| Term | Meaning |
+|---|---|
+| **Script** | A definition (TOML) describing a command, its parameters, limits and access. Identified by a stable `id`. |
+| **Run** | One execution of a script with a set of parameter values. |
+| **Supervisor** | A small detached process that owns exactly one run's child process. |
+| **Runner** | The component that accepts runs, enforces concurrency, and spawns and talks to supervisors. It runs in-process in v1. |
+| **Run dir** | On-disk directory for one run, written by its supervisor. |
+| **Source** | Where a parameter's options or default come from (static, command, files). |
+| **Artifact** | A file produced by a run and kept for download. |
+| **Result** | Optional structured JSON a script emits to summarize the run. |
+
+---
+
+## 3. Architecture overview
+
+```
+                ┌─────────────────────────── cue (single binary) ──────────────────────────┐
+ Browser ──────►│  server (axum)                                                            │
+ (SvelteKit SPA,│   ├─ REST /api/v1 + SSE /api/v1/events                                   │
+  embedded)     │   ├─ auth (none|local|oidc|proxy), sessions, tokens, authz               │
+ CLI / CI ─────►│   ├─ config loader (TOML, hot reload, validation, param graph)           │
+                │   ├─ resolver (sources, cache)                                            │
+                │   ├─ scheduler, notifier, retention, audit                                │
+                │   └─ storage (SQLite via repository traits)                               │
+                │            │  RunnerApi (versioned protocol)                              │
+                │            ▼                                                              │
+                │  runner (in-process in v1)                                                │
+                │   ├─ queue + concurrency (global, per-script, concurrency_key)           │
+                │   └─ supervisor client (unix sockets)                                     │
+                └────────────┼──────────────────────────────────────────────────────────────┘
+                             │ spawn `cue supervise <run-dir>` (setsid, detached)
+                             ▼
+                   supervisor ── owns ──► script process group (pipes or PTY)
+                     │  writes run dir: meta.json, output.frames, output.log, exit.json, artifacts/
+                     └─ listens on run-dir/control.sock (stream output, stdin, resize, stop, kill)
+```
+
+**Key properties**
+- The supervisor never touches the database. The run dir is its only durable output, which keeps it simple and avoids database write contention.
+- On startup the server **reconciles**. It scans run dirs for runs that are still active, reconnects to live `control.sock`s, records exits that happened while it was down, and marks runs whose supervisor vanished without an exit record as `lost`.
+- In remote mode later, the runner moves to another host and the `RunnerApi` is carried over the network. Supervisors don't change.
+
+---
+
+## 4. Execution
+
+### 4.1 Run directory layout
+
+```
+<data_dir>/runs/<yyyy>/<mm>/<run-id>/
+  meta.json          # immutable: run id, script id + config hash, resolved argv/env (secrets masked), cwd, user, trigger, timestamps
+  control.sock       # present while supervisor is alive
+  supervisor.pid
+  output.frames      # source of truth: framed chunks
+  output.frames.idx  # sparse index: (byte_offset, timestamp) every N KB
+  output.log         # plain concatenated output for humans/grep (masked)
+  exit.json          # written last, atomically: {state, exit_code, signal, ended_at, truncated}
+  result.json        # optional, copied from $RUN_RESULT_JSON
+  params.json        # $RUN_PARAMS_JSON (secret values included; mode 0600, deleted at exit)
+  artifacts/         # $RUN_ARTIFACTS_DIR
+  inputs/            # uploaded files for `file` params
+```
+
+`exit.json` is written via a temp file and rename, so its presence is the commit point for "run finished." Compression of finished output is deferred (it would add a C dependency). Use filesystem compression (btrfs/zfs) if needed.
+
+**Output path.** The server streams output by *tailing `output.frames` from disk*, not over the control socket. Live output, replay and resume after a server restart all use the same code path. The control socket carries only control messages (stop, kill, stdin, resize, status).
+
+**Run IDs** are ULIDs: sortable, unique without coordination, and safe in URLs.
+
+### 4.2 Supervisor
+
+`cue supervise <run-dir>` is a hidden subcommand of the same binary.
+
+1. It double-forks / `setsid()` to detach from the server's session and process group.
+2. It reads `meta.json` and starts the script in a **new process group**:
+   - **pipes mode** (default): stdout and stderr are captured separately, and stdin is `/dev/null` unless `stdin` is enabled.
+   - **pty mode** (`interactive = true`): a single PTY stream with a window size.
+3. It writes frames as output arrives. **Masking** (secret parameter values, and environment values marked secret) is applied before bytes reach disk or any client.
+4. It serves `control.sock` with a small length-prefixed protocol carrying `Attach{from_offset}`, `Stdin{bytes}`, `Resize{cols,rows}`, `Stop`, `Kill` and `Status`.
+5. **Stop** sends SIGTERM to the process group, waits `stop_grace` (default 10s), then sends SIGKILL. **Kill** sends SIGKILL immediately. **Timeout** runs the stop sequence and records `timed_out`.
+6. It enforces `max_output`. Past the limit, output is dropped, a truncation marker is written, the run continues, and `exit.json.truncated = true`.
+7. On exit it collects artifacts (`collect` globs, §8), writes `exit.json`, removes `control.sock` and exits.
+
+Platform specifics (process groups, PTY, signals, later cgroups on Linux) sit behind a `Platform` trait.
+
+**Frame format** (`output.frames`):
+
+```
+u8  stream   (0=stdout, 1=stderr, 2=pty, 3=system)
+u64 ts_us    (unix micros)
+u32 len
+[len] bytes
+```
+
+The SSE `id` is the byte offset into the *logical output*, the concatenation of payloads, so clients resume exactly where they left off.
+
+### 4.3 Runner and protocol
+
+```rust
+#[async_trait]
+trait RunnerApi {
+    async fn hello(&self, proto: ProtoVersion) -> Result<RunnerInfo>;
+    async fn submit(&self, spec: RunSpec) -> Result<RunHandle>;        // queued or starting
+    async fn attach(&self, run: RunId, from: u64) -> Result<OutputStream>;
+    async fn input(&self, run: RunId, ev: InputEvent) -> Result<()>;  // stdin / resize
+    async fn stop(&self, run: RunId, mode: StopMode) -> Result<()>;
+    async fn events(&self) -> Result<RunnerEventStream>;              // state transitions
+    async fn reconcile(&self) -> Result<Vec<RunStatus>>;
+}
+```
+
+The protocol is versioned from the first commit (a `hello` handshake). The v1 runner is an in-process implementation. A remote runner later implements the same trait over a network transport (e.g. gRPC or WebSocket with mTLS).
+
+**Concurrency** is enforced by the runner:
+- global `runner.max_concurrent`
+- per-script `max_concurrent`, `on_limit = "queue" | "reject"`
+- per-script `concurrency_key` (a template, e.g. `"{env}"`), which limits concurrency per distinct key value
+
+---
+
+## 5. Script definitions (config as code)
+
+### 5.1 Layout
+
+```
+<config_dir>/
+  server.toml                # server settings (§12)
+  access.toml                # groups, grants
+  scripts/
+    deploy.toml              # one script per file (subdirectories allowed)
+    backups/nightly.toml
+```
+
+- Files are the **source of truth**. They are hot-reloaded on change, detected by polling mtimes every 2s (no file-watcher dependency). An invalid file is reported, and the **last valid version stays active**.
+- The script `id` comes from an explicit `id` field, or from the file path (`backups/nightly`). IDs are stable across edits so history stays linked.
+- Each run records the **config hash** of the definition it ran with.
+- The UI is read-only for definitions in v1.
+
+### 5.2 Example
+
+```toml
+id = "deploy"
+name = "Deploy service"
+description = "Roll out a service to an environment."
+tags = ["prod", "deploy"]
+group = "Deployments"              # catalog section
+
+command = ["./deploy.sh", "--env", "{env}", "{?dry_run:--dry-run}", "{services...}"]
+cwd = "/opt/ops"
+env = { DEPLOY_TOKEN = "{token}", LOG_FORMAT = "plain" }
+shell = false                       # default; true = command is a single string run via /bin/sh -c (explicit opt-in)
+
+timeout = "30m"
+stop_grace = "15s"
+max_concurrent = 1
+on_limit = "queue"
+concurrency_key = "{env}"
+max_output = "100MB"
+interactive = false
+
+artifacts = ["report.html", "*.csv"]
+collect = ["/var/reports/{env}/*.pdf"]
+
+[[params]]
+name = "env"
+type = "choice"
+label = "Environment"
+required = true
+options = { static = ["staging", "prod"] }
+default = "staging"
+
+[[params]]
+name = "services"
+type = "multi_choice"
+label = "Services"
+options = { command = ["./list-services.sh", "{env}"], ttl = "60s", timeout = "5s" }
+
+[[params]]
+name = "dry_run"
+type = "bool"
+default = true
+
+[[params]]
+name = "token"
+type = "secret"
+required = true
+visible_if = { env = "prod" }
+
+[[schedules]]
+id = "nightly-staging"
+cron = "0 2 * * *"
+timezone = "Europe/Berlin"
+params = { env = "staging", services = ["api", "web"], dry_run = false }
+run_as = "service:scheduler"
+
+[[notify]]
+on = ["failed", "timed_out"]
+channel = "ops"
+```
+
+### 5.3 Validation (`cue validate`)
+- TOML schema (also published as JSON Schema, generated from the serde types)
+- template references point at real parameters, and `...` is used only on lists
+- the parameter dependency graph has no cycles
+- `command` sources don't reference `secret` params unless `allow_secret_inputs = true`
+- `collect` paths are inside the configured `allowed_collect_roots`
+- grants reference known groups, tags and scripts
+- exit code is non-zero on any error, and output can be JSON for CI annotations
+
+---
+
+## 6. Parameters
+
+### 6.1 Types
+
+| Type | Options | Template value |
+|---|---|---|
+| `text` | `multiline`, `pattern`, `min_len`, `max_len`, `validate` (`ipv4`, `ipv6`, `cidr`, `email`, `url`, `hostname`) | the string |
+| `secret` | `pattern`, `min_len`; always masked, never cached or logged | the string |
+| `int`, `float` | `min`, `max`, `step` | decimal |
+| `bool` | — | used with `{?name:...}` |
+| `choice` | `options`, `allow_custom` | the value |
+| `multi_choice` | `options`, `min`, `max` | list (`{name...}`) |
+| `date`, `datetime` | `format` (strftime), `min`, `max` | formatted |
+| `file` | `max_size`, `accept` | path to uploaded file in `inputs/` |
+| `path` | `options = { files = {...} }`, `kind = file\|dir`, `multiple` | absolute path(s) |
+
+Common fields: `name`, `label`, `description`, `required`, `default`, `group` (form section), `visible_if`. A parameter hidden by `visible_if` is omitted from argv and env, and from `$RUN_PARAMS_JSON`.
+
+### 6.2 Templates
+Templates are used in `command`, `env`, `concurrency_key`, `collect` and `command` sources.
+
+| Syntax | Meaning |
+|---|---|
+| `{x}` | Exactly one argv element (or a substring of one) holding the value of `x`. Never split or shell-interpreted. |
+| `{x...}` | Must be a whole argv element. Expands a list into N elements (zero if empty). |
+| `{?x:text}` | Whole element. Included as `text` (which may itself contain `{y}`) when `x` is truthy or set, otherwise omitted. |
+| `{{` / `}}` | Literal braces. |
+
+Every run also gets these environment variables:
+
+| Variable | Contents |
+|---|---|
+| `RUN_ID` | the run's ULID |
+| `RUN_PARAMS_JSON` | path to a 0600 JSON file with all visible values (secrets included) |
+| `RUN_ARTIFACTS_DIR` | directory whose contents become artifacts |
+| `RUN_RESULT_JSON` | path the script may write a result to (§8.2) |
+| `CUE_USER` | audit name of the triggering identity |
+| `CUE_TRIGGER` | `manual`, `schedule:<id>`, `api_token:<id>` or `retry_of:<run>` |
+
+The API and UI show a **resolved command preview** (secrets masked) before submitting, and store it in `meta.json`.
+
+### 6.3 Sources and dependencies
+
+```toml
+options = { static = ["a", "b"] }
+options = { command = ["./list.sh", "{env}"], ttl = "60s", timeout = "5s", max_bytes = "1MB" }
+options = { files = { root = "/srv/backups/{env}", glob = "*.tar.zst", recursive = false } }
+```
+
+- **Dependencies** are inferred from the template references in a source. The graph is built and checked for cycles at load time.
+- A `command` source prints one value per line, or a JSON array of strings or `{value, label}` objects.
+- Sources run through the runner with the same OS identity as runs, under the `timeout`, `max_bytes` and concurrency limits. They don't create run records.
+- **Cache key** = (script id, config hash, param name, values of its dependencies). TTL comes from the config, defaulting to 0 (no cache).
+- A source failure becomes a **field-level error**. The rest of the form keeps working.
+- `default` may also be a source, which uses the first value.
+
+### 6.4 Resolution API
+
+`POST /api/v1/scripts/{id}/resolve`
+
+```json
+// request
+{ "values": { "env": "prod" }, "changed": ["env"] }
+// response
+{
+  "fields": {
+    "services": { "visible": true, "options": [{"value":"api"},{"value":"web"}], "error": null },
+    "token":    { "visible": true, "required": true }
+  },
+  "errors": { "token": "required" },
+  "preview": { "argv": ["./deploy.sh","--env","prod","--dry-run"], "env": {"DEPLOY_TOKEN":"••••"} }
+}
+```
+
+It is stateless, and the client debounces calls. On `POST /runs` the server **resolves and validates everything again**. Client-side validation is a convenience only.
+
+---
+
+## 7. Runs
+
+### 7.1 State machine
+
+```
+pending ──► queued ──► starting ──► running ──► succeeded
+   │           │           │            ├────► failed       (non-zero exit)
+   │           │           │            ├────► stopped      (user stop)
+   │           │           │            ├────► killed       (user kill)
+   │           │           │            ├────► timed_out
+   │           │           └────────────┴────► lost         (supervisor vanished, no exit.json)
+   └───────────┴─────────────────────────────► cancelled    (removed before start)
+skipped  (schedule fired but permission/param check failed; terminal, never ran)
+```
+
+`pending` is reserved for approval gates and unused in v1.
+
+### 7.2 Output streaming
+- `GET /api/v1/runs/{id}/output`
+  - `Accept: text/event-stream`: SSE. Replays from disk, then switches to the live stream. `id:` is the byte offset, and `Last-Event-ID` resumes. Query parameters: `streams=stdout,stderr` and `timestamps=1`.
+  - `Accept: text/plain`: a download, with an optional `?from=&to=` byte range.
+- `GET /api/v1/runs/{id}/terminal`: a **WebSocket**, only for `interactive` runs. It carries output, stdin and resize events, and needs the `run_interactive` permission.
+
+---
+
+## 8. Artifacts and results
+
+### 8.1 Artifacts
+- Anything in `$RUN_ARTIFACTS_DIR` at exit is kept.
+- `artifacts = [globs]` declares expected outputs, so the UI shows placeholders and marks missing ones.
+- `collect = [templated globs]` copies files from outside the run dir at exit. They must be inside `allowed_collect_roots`.
+- Downloads use **short-lived signed URLs** (`/a/{token}`) so they work in `<img>` tags and curl. Access follows `view_runs`.
+- **Previews:** images, text, CSV, JSON, and Markdown rendered with sanitization. **HTML** is served from `/a/...` with `Content-Security-Policy: sandbox` and shown in a sandboxed iframe, so a malicious report can't read the session.
+
+### 8.2 Result
+
+The script may write `$RUN_RESULT_JSON`:
+
+```json
+{
+  "summary": "Deployed 3 services to prod",
+  "status": "warning",
+  "fields": { "version": "1.4.2", "hosts": 3 },
+  "links": [{ "label": "Grafana", "url": "https://..." }]
+}
+```
+
+It's validated and size-capped (64KB). The UI shows it as a result card above the output. It's stored in SQLite, so `fields` can be filtered in history.
+
+---
+
+## 9. Storage
+
+- **SQLite** in WAL mode via `rusqlite` (bundled SQLite, few dependencies), with embedded SQL migrations tracked in `PRAGMA user_version` (`cue migrate`, also run automatically on `serve`). Queries are covered by tests rather than compile-time checks.
+- All access goes through **repository traits** (`RunRepo`, `UserRepo`, `ScheduleRepo`, `AuditRepo`, …) so Postgres can be added later.
+- Exactly **one server process** owns the database in v1. Startup takes a lock file.
+
+**Core tables (sketch)**
+
+| Table | Purpose |
+|---|---|
+| `runs` | id, script_id, config_hash, state, trigger, user_id, token_id, schedule_id, retry_of, concurrency_key, queued_at, started_at, ended_at, exit_code, signal, truncated, result_summary, result_status |
+| `run_params` | run_id, name, value_json (secrets stored as a redacted marker only) |
+| `run_result_fields` | run_id, key, value (for filtering) |
+| `artifacts` | run_id, path, size, mime, sha256 |
+| `users` | id, kind (local/oidc/proxy/service), subject, display_name, email, password_hash, disabled, last_interactive_login_at |
+| `groups`, `user_groups` | local groups, and memberships snapshotted from IdP claims |
+| `sessions` | id_hash, user_id, created_at, last_seen_at, expires_at, ip, user_agent |
+| `api_tokens` | id, kind (personal/service), owner_user_id, name, hash, scopes_json, expires_at, last_used_at, revoked_at |
+| `schedules` | user-created schedules (file-defined ones live in config and are mirrored for history linking) |
+| `subscriptions` | user notification subscriptions |
+| `audit_events` | append-only (§11) |
+
+Run dirs hold output and artifacts. SQLite holds everything that needs querying.
+
+---
+
+## 10. Identity, auth and authorization
+
+### 10.1 Auth modes (one per deployment)
+
+| Mode | Behaviour |
+|---|---|
+| `none` | Everyone is an anonymous admin. **Refuses non-loopback binds** unless `--insecure-no-auth`. |
+| `local` | Users in SQLite with argon2id hashes. Managed via `cue user ...` and the admin UI. `cue import-htpasswd` imports existing users. |
+| `oidc` | *Cargo feature `oidc`, off in the minimal build.* `proxy` mode with oauth2-proxy or Authelia forward-auth covers the same IdPs with no OIDC code in Cue. Generic OIDC (tested against Keycloak, Authelia and Authentik). Authorization code + PKCE. The user is created or updated on login from `sub`, email, name and a configurable groups claim. |
+| `proxy` | Trusts `X-Forwarded-User` / `X-Forwarded-Groups` (configurable names) **only from `trusted_proxies` CIDRs**. |
+
+### 10.2 Sessions
+Sessions are **server-side rows**, sent as an `HttpOnly; Secure; SameSite=Lax` cookie holding a random ID (only its hash is stored). Requests that change state need a CSRF token (double-submit or header check). Users and admins can list and revoke sessions.
+
+### 10.3 API tokens
+- `Authorization: Bearer cue_<prefix>_<secret>`. Stored as hashes and shown once.
+- **Personal tokens** act as their owner, with permissions from the owner's **group snapshot at their last interactive login**.
+- **Service tokens** are owned by the system and created by admins, limited to specific scripts or tags and permissions. They don't depend on any person's account.
+- Tokens **expire** (default 90 days, with a configurable maximum) and can be revoked.
+- **Inactivity cutoff:** in `oidc` and `proxy` modes a personal token stops working if its owner hasn't logged in interactively for `token_inactivity_days` (default 30). This bounds the offboarding gap without integrating with the IdP.
+- Roadmap: accept IdP-issued JWT access tokens (validated against the IdP's JWKS) for machine identities.
+
+### 10.4 Authorization
+
+```toml
+# access.toml
+[groups]                       # local groups (merged with IdP/proxy groups by name)
+ops = ["alice", "bob"]
+
+[[grant]]
+groups = ["ops"]
+tags = ["prod"]
+permissions = ["view", "run", "view_runs:all", "stop_runs:own", "schedule"]
+
+[[grant]]
+groups = ["dev"]
+scripts = ["deploy"]
+permissions = ["view", "run", "view_runs:own"]
+
+[admins]
+groups = ["platform-admins"]
+```
+
+- **Script permissions:** `view`, `run`, `run_interactive`, `view_runs:own|all`, `stop_runs:own|all`, `schedule`.
+- **Global permissions:** `admin`, `audit:read`.
+- **Deny by default.** A script with no grants is visible to admins only.
+- Grants can also go inline in a script file as `[[access]]`.
+- Permissions are evaluated **on every request and every time a schedule fires**.
+
+---
+
+## 11. Scheduling, notifications, audit, retention
+
+### 11.1 Scheduling
+- **File-defined** (`[[schedules]]` in the script's TOML): read-only in the UI and run as `run_as` (a service identity).
+- **User-created** (SQLite): need `schedule`. They run **as the owner** and can be paused or deleted by the owner or an admin.
+- Cron (5 fields) plus shorthands (`@daily`, `every 15m`), with a `timezone` per schedule and one-off `at` times.
+- `on_missed = "skip" | "run_once"` (default `skip`), with no flood of catch-up runs.
+- When a schedule fires: check the owner is active and has `run`, then **re-validate the stored params** against the current config. On failure, record a `skipped` run with the reason and notify the owner and admins.
+- Overlap is handled by the script's concurrency settings.
+
+### 11.2 Notifications
+Channels are defined in `server.toml`:
+
+```toml
+[channels.ops]
+type = "apprise"               # also: "webhook" (HMAC-SHA256 signed JSON), "ntfy". Email goes via Apprise (no SMTP client in Cue).
+url  = "http://apprise:8000/notify/ops"
+```
+
+- Rules are set per script or per tag with `[[notify]] on = [...] channel = "..."`. Events: `started`, `succeeded`, `failed`, `stopped`, `killed`, `timed_out`, `lost`, `skipped`.
+- Users can subscribe to scripts in the UI (email or a personal webhook).
+- Delivery is async with retry and backoff. Failures are logged and surfaced in the admin UI.
+
+### 11.3 Audit
+`audit_events` is append-only: `ts, actor_user_id, actor_token_id, ip, action, target_kind, target_id, details_json`. It covers logins and logouts, run start/stop/kill, schedule changes, token creation and revocation, user, group and session changes, and config reloads (with the content hash). Viewable with `audit:read`. It can optionally be mirrored as JSON lines to stdout or a file.
+
+### 11.4 Retention
+- Global defaults, overridable per script: `keep_days = 90`, `keep_runs = 1000` (whichever limit hits first), `keep_artifacts_days = 30`.
+- Audit events are kept for `audit_keep_days = 365`.
+- A background job deletes database rows and run dirs together. Disk usage is shown in the admin UI.
+
+---
+
+## 12. API (v1)
+
+Conventions:
+- JSON, under `/api/v1`, with resource nouns
+- Errors as **RFC 9457** `application/problem+json`
+- **Cursor pagination** (`?cursor=&limit=`)
+- `Idempotency-Key` on `POST /runs`
+- **OpenAPI 3.1**, hand-written (`docs/openapi.yaml`, spec-first), served at `/api/v1/openapi.json`. A test checks that every route is documented.
+- Frontend API types are hand-written TypeScript in v1 (a generator would add npm dependencies)
+
+| Method & path | Purpose |
+|---|---|
+| `GET /scripts` | Catalog (filtered by `view`), with search, tags and groups |
+| `GET /scripts/{id}` | Definition: params, schedules, permissions for the caller |
+| `POST /scripts/{id}/resolve` | Resolve form state (§6.4) |
+| `POST /runs` | Start a run `{script, params}` (multipart if there are `file` params) |
+| `GET /runs` | History: filter by script, user, state, trigger, time range, result fields |
+| `GET /runs/{id}` | Run detail, including result and artifacts |
+| `POST /runs/{id}/stop`, `/kill`, `/retry` | Lifecycle actions |
+| `GET /runs/{id}/output` | SSE or plain text (§7.2) |
+| `GET /runs/{id}/terminal` | WebSocket for interactive runs |
+| `GET /runs/{id}/artifacts`, `POST /runs/{id}/artifacts/{path}/link` | List artifacts, or create a signed link |
+| `GET/POST /schedules`, `GET/PATCH/DELETE /schedules/{id}` | User schedules, plus read-only file schedules |
+| `GET /events` | SSE: run state changes and queue updates the caller can see |
+| `GET /me`, `GET/POST/DELETE /me/tokens`, `GET/DELETE /me/sessions`, `GET/PUT /me/subscriptions` | Self-service |
+| `GET/POST/PATCH /admin/users`, `/admin/groups`, `/admin/tokens`, `/admin/sessions` | Admin |
+| `GET /admin/audit`, `GET /admin/config/status`, `GET /admin/storage` | Admin |
+| `GET /auth/info`, `POST /auth/login`, `POST /auth/logout`, `GET /auth/oidc/callback` | Auth |
+
+Not versioned: `/healthz`, `/readyz`, `/metrics`.
+
+---
+
+## 13. Frontend
+
+- **SvelteKit** (static adapter, SPA) + TypeScript + **plain CSS** (design tokens as custom properties, no Tailwind). Output is rendered by our own ANSI-to-HTML renderer. **xterm.js** is added only with interactive PTY mode.
+- Built assets are **embedded in the binary** by a `build.rs` that generates `include_bytes!` tables, and served with long-cache hashed filenames.
+- **v1 screens:**
+  1. **Catalog**: search, tag and group filters, favorites, recent runs per script.
+  2. **Run form**: live resolution, field groups, `visible_if`, field-level source errors, a resolved-command preview, and prefill from the URL (`/scripts/deploy?env=prod`).
+  3. **Run view**: live terminal, stdout/stderr filter, timestamps toggle, result card, artifacts with previews, stop, kill, and re-run with the same params.
+  4. **History**: filters (script, user, state, trigger, date range, result fields) and cursor pagination.
+  5. **Schedules**: list, create from the run form ("schedule this"), pause, delete.
+  6. **Profile**: tokens, sessions, subscriptions.
+  7. **Admin**: users, groups, tokens, sessions, audit log, config validation status, storage.
+- Dark mode, mobile-friendly layouts, keyboard navigation, and live updates via `/api/v1/events`.
+
+---
+
+## 14. Server config and CLI
+
+```toml
+# server.toml  (any key overridable via env: CUE__AUTH__MODE=oidc)
+listen = "127.0.0.1:7070"
+public_url = "https://cue.example.com"
+config_dir = "/etc/cue"
+data_dir = "/var/lib/cue"
+allowed_collect_roots = ["/var/reports"]
+
+[auth]
+mode = "oidc"
+token_inactivity_days = 30
+[auth.oidc]
+issuer = "https://auth.example.com/realms/ops"
+client_id = "cue"
+client_secret_file = "/run/secrets/cue-oidc"
+groups_claim = "groups"
+
+[runner]
+max_concurrent = 16
+
+[retention]
+keep_days = 90
+keep_runs = 1000
+keep_artifacts_days = 30
+audit_keep_days = 365
+
+[log]
+format = "json"   # or "pretty"
+```
+
+**CLI** (`cue`):
+
+| Command | Purpose |
+|---|---|
+| `serve` | Run the server |
+| `validate [--json]` | Validate the config dir (for CI) |
+| `migrate` | Apply database migrations |
+| `user add\|disable\|enable\|reset-password\|list` | Manage local users |
+| `token create\|list\|revoke` | Manage API tokens |
+| `run <script> -p k=v [--follow]` | Start a run on a server via the API |
+| `import-htpasswd <file>` | Import local users |
+| `supervise <run-dir>` | Internal; hidden |
+
+---
+
+## 15. Observability
+- `/healthz` (the process is alive) and `/readyz` (database is writable, runner is responding, config is loaded).
+- Prometheus `/metrics`: `cue_runs_total{script,state}`, `cue_run_duration_seconds`, `cue_runs_active`, `cue_queue_depth`, `cue_source_resolve_seconds`, `cue_config_reload_errors_total`.
+- `tracing` logs in JSON or pretty format, with request and run IDs in spans. Optional OpenTelemetry export (cargo feature `otel`).
+
+---
+
+## 16. Security notes
+- No shell by default. `shell = true` is explicit, flagged in the UI, and rejected for scripts that use `secret` params unless `allow_secret_inputs = true`.
+- Secrets are masked in the supervisor before output reaches disk. They're never written to SQLite, never in the cache, and never in `meta.json`. `params.json` is 0600 and deleted at exit.
+- `collect` and `path` sources are confined to the configured roots, with symlinks resolved before the check.
+- HTML artifacts are sandboxed. Signed artifact links are short-lived and bound to a run and path.
+- `none` auth refuses public binds. `proxy` auth trusts headers only from configured CIDRs.
+- Cue does not sandbox scripts. They run as the Cue service user, so run Cue as a dedicated low-privilege user. (Linux cgroup and namespace limits are a possible later addition behind the `Platform` trait.)
+
+---
+
+## 17. Workspace layout
+
+```
+cue/
+  Cargo.toml              # workspace
+  flake.nix               # dev shell (rust, node, pnpm, sqlite)
+  crates/
+    cue-core/             # domain types, config model + loader, templates, param graph, validation (no I/O beyond fs reads)
+    cue-supervisor/       # supervisor process: spawn, frames, masking, control socket
+    cue-runner/           # RunnerApi trait + in-process impl, queue, concurrency, supervisor client
+    cue-server/           # axum app: API, auth, storage (sqlx), scheduler, notifier, retention, embedded web
+    cue-cli/              # the `cue` binary: clap subcommands wiring everything together
+  web/                    # SvelteKit app
+  examples/config/        # example server.toml, access.toml, scripts/
+  docs/DESIGN.md
+```
+
+Allowed runtime crates (see §21 before adding anything): `tokio`, `axum`/`hyper`, `serde`, `serde_json`, `toml`, `rusqlite` (bundled), `rustix`, `tracing` (core only), RustCrypto (`argon2`, `sha2`, `hmac`), `getrandom`. Feature-gated: `oidc` (`openidconnect`), `otel`.
+
+---
+
+## 18. Testing
+- **cue-core:** unit tests plus randomized tests (in-tree PRNG, §20) for the template engine (round-trips, no splitting, list expansion) and the parameter graph (cycle detection, resolution order).
+- **cue-supervisor / cue-runner:** integration tests running real shell scripts in temp dirs. They cover the stop/kill/timeout sequence, process-group cleanup (grandchildren die), masking, output caps, PTY mode, and **a server restart mid-run** (reconcile reconnects and records the exit).
+- **cue-server:** API tests against a temporary SQLite database, plus contract tests validating responses against the generated OpenAPI spec. Auth flows are tested against a Keycloak container in CI (optional job).
+- **web:** Playwright end-to-end tests for the catalog, run form, run view, history and schedules.
+- **CI:** `cargo fmt`, `clippy -D warnings`, tests, `cue validate examples/config`, the web build, and Playwright.
+
+---
+
+## 19. Build plan
+
+| Phase | Scope | Exit criteria |
+|---|---|---|
+| **0. Skeleton** | Workspace, flake, CI, the `cue` CLI with stub subcommands, axum `/healthz`, an empty SvelteKit app embedded | `cargo build` produces one binary serving a placeholder UI |
+| **1. Core** | Config model and loader, templates, param types, validators, the dependency graph, `cue validate` | Example config validates, and bad configs give clear errors |
+| **2. Execution** | Supervisor (pipes), run dirs, frames, masking, stop/kill/timeout, in-process runner, reconcile | Runs survive a server restart in an integration test |
+| **3. API v1 (no auth)** | SQLite, `/scripts`, `/resolve`, `/runs`, SSE output, `/events`, OpenAPI, CLI `run` | End-to-end run via curl and the CLI |
+| **4. Frontend v1** | Catalog, run form, run view, history | Usable for a single user |
+| **5. Auth & authz** | local, oidc, proxy, sessions, CSRF, tokens, access.toml, audit | Keycloak and Authelia login works, and permissions are enforced |
+| **6. Ops features** | Artifacts and results, schedules, notifications, retention, PTY mode, metrics | Feature-complete v1 |
+| **7. Hardening & release** | Playwright tests, docs, packaging (musl, macOS, Docker, Nix, Homebrew), `cargo-dist` | 1.0 |
+
+---
+
+## 20. Dependency policy (supply chain)
+
+**Principle: minimal, not zero.** Depend on large, heavily reviewed projects for the hard, security-critical parts (async runtime, HTTP, serialization, SQLite, crypto, TLS). Write the easy convenience parts ourselves.
+
+**Rust**
+- New runtime dependencies need a justification in the PR: what it does, its transitive count (`cargo tree -p <crate> -e normal`), who maintains it, and why our own code would be worse.
+- Prefer crates from tokio-rs, serde-rs, rust-lang, RustCrypto, rustls and bytecodealliance.
+- Disable default features. Enable only what is used.
+- Optional heavy integrations (`oidc`, `otel`) are cargo features, off by default.
+- Dev-dependencies count too, because they run on developer and CI machines. Randomized tests use a small in-tree PRNG instead of `proptest`.
+- `cargo deny check` (advisories, licenses, sources, duplicate bans) in CI. `cargo vet` once the graph is small enough to audit.
+- `Cargo.lock` committed. CI and releases build with `--locked`. Releases use `cargo auditable`.
+- Dependencies are updated on a schedule (monthly), not as soon as releases appear.
+
+**npm (build-time only; nothing from npm runs on the server)**
+- `minimumReleaseAge` of 7 days in `pnpm-workspace.yaml`, so freshly published (possibly compromised) versions are never installed.
+- Install scripts are blocked (pnpm default), with an explicit allowlist (currently empty).
+- `--frozen-lockfile` in CI.
+- Code that ships to users is limited to Svelte's runtime plus our own code.
+
+**CI**
+- GitHub Actions pinned to commit SHAs. `permissions: contents: read` by default.
+- Release builds run in the Nix sandbox (hermetic, no network after fetch).
+
+## 21. Open questions
+- Exact control-socket wire format (a hand-rolled length-prefixed protocol vs `postcard`/`bincode` framing).
+- Whether `float` needs a decimal mode (exact representation for money-like values).
+- Whether to ship a JSON Schema for editors (TOML LSP via `taplo`) in v1 or v1.1.
+- Final decision on compressing `output.frames` vs keeping it uncompressed for fast seeking (zstd seekable format is an option).
+
+---
+
+## 22. Implementation notes (MVP, 2026-11-30)
+
+What phases 0–4 actually built, and where it differs from the sections above:
+
+| Area | As built |
+|---|---|
+| Crates | `cue-core`, `cue-supervisor`, `cue-server`, `cue-cli`. The runner is a module in `cue-server` (`runner.rs`) rather than its own crate. The protocol boundary is the run dir plus the control socket, which is what a remote runner would carry. |
+| Run dir | Flat: `<data_dir>/runs/<run-id>/` (no year/month nesting; retention keeps it bounded). A relative `data_dir` resolves against the config dir. |
+| Control socket | `<run-dir>/control.sock`, or a short deterministic fallback in the temp dir when that path exceeds the OS limit for Unix sockets (`spec::socket_path`). |
+| Supervisor failures | If the supervisor can't start (bad spec, bind failure), it still writes a `failed` `exit.json` with the reason. `lost` is reserved for a supervisor that vanished. |
+| States | `starting` is not persisted. Runs go `queued → running` when the supervisor is spawned. |
+| Run IDs | ULIDs, monotonic within a process, so the FIFO queue order is exact. |
+| Shell | There is no `shell = true` field. Use the explicit `["sh", "-c", "<script>", "_", "{param}"]` pattern, which keeps values out of the script text. Literal `{`/`}` in templates are written `{{`/`}}`. |
+| Sources | Command sources run in the server process with timeout, output cap and TTL cache. Moving them behind the runner protocol is future work. |
+| Logging | Our own minimal stderr logger. `tracing` was dropped to keep dependencies down. |
+| Not yet built | Auth (phase 5), artifacts and results, schedules, notifications, retention job, PTY mode, `file` params, metrics. Config using unbuilt features (`interactive`, `type = "file"`) is rejected at load with a clear error rather than silently ignored. |
+| Dependencies | 72 third-party crates in the `cue` binary (Linux, normal deps) and 56 npm packages at build time, all published at least 7 days before install. `cargo deny` passes. |

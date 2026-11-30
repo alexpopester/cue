@@ -1,0 +1,44 @@
+# Demo: dependent options, conditional fields, secrets, concurrency keys.
+name = "Deploy (demo)"
+description = "Pretend to roll services out to an environment."
+group = "Demo"
+tags = ["demo", "deploy"]
+command = [
+  "sh", "-c",
+  'printf "\033[1mDeploying to %s\033[0m\n" "$1"; shift; for s in "$@"; do echo "  -> $s"; sleep 0.3; done; [ "$DRY" = true ] && echo "(dry run, nothing changed)"; echo "token: $DEPLOY_TOKEN"',
+  "deploy", "{env}", "{services...}",
+]
+env = { DRY = "{dry_run}", DEPLOY_TOKEN = "{token}" }
+timeout = "5m"
+concurrency_key = "{env}"
+max_concurrent = 2
+
+[[params]]
+name = "env"
+type = "choice"
+label = "Environment"
+options = ["staging", "prod"]
+default = "staging"
+required = true
+
+[[params]]
+name = "services"
+type = "multi_choice"
+label = "Services"
+description = "Options come from a command that depends on the environment."
+options = { command = ["sh", "-c", 'echo api; echo web; [ "$0" = prod ] && echo billing; true', "{env}"], ttl = "30s" }
+min = 1
+
+[[params]]
+name = "dry_run"
+type = "bool"
+label = "Dry run"
+default = true
+
+[[params]]
+name = "token"
+type = "secret"
+label = "Deploy token"
+description = "Only needed for prod. Masked in logs, history and the API."
+required = true
+visible_if = { env = "prod" }

@@ -1,0 +1,80 @@
+{
+  "openapi": "3.1.0",
+  "info": { "title": "Cue API", "version": "1", "description": "Run scripts with typed parameters. See docs/DESIGN.md §12." },
+  "servers": [{ "url": "/api/v1" }],
+  "paths": {
+    "/": { "get": { "summary": "Server info", "responses": { "200": { "description": "name, version, runner_protocol" } } } },
+    "/openapi.json": { "get": { "summary": "This document", "responses": { "200": { "description": "OpenAPI 3.1" } } } },
+    "/scripts": { "get": { "summary": "List scripts", "responses": { "200": { "description": "{ items: ScriptSummary[] }" } } } },
+    "/scripts/{id}": {
+      "get": { "summary": "Script detail with parameters", "parameters": [{ "$ref": "#/components/parameters/scriptId" }],
+        "responses": { "200": { "description": "ScriptDetail" }, "404": { "$ref": "#/components/responses/Problem" } } }
+    },
+    "/scripts/{id}/resolve": {
+      "post": { "summary": "Resolve form state: options, visibility, defaults, errors, command preview",
+        "parameters": [{ "$ref": "#/components/parameters/scriptId" }],
+        "requestBody": { "content": { "application/json": { "schema": { "type": "object", "properties": { "values": { "type": "object" } } } } } },
+        "responses": { "200": { "description": "{ fields, errors, preview }" }, "404": { "$ref": "#/components/responses/Problem" } } }
+    },
+    "/runs": {
+      "get": { "summary": "Run history, newest first",
+        "parameters": [
+          { "name": "script", "in": "query", "schema": { "type": "string" } },
+          { "name": "state", "in": "query", "schema": { "$ref": "#/components/schemas/RunState" } },
+          { "name": "q", "in": "query", "schema": { "type": "string" }, "description": "substring of script name or user" },
+          { "name": "cursor", "in": "query", "schema": { "type": "string" } },
+          { "name": "limit", "in": "query", "schema": { "type": "integer", "maximum": 200 } }
+        ],
+        "responses": { "200": { "description": "{ items: Run[], next_cursor }" } } },
+      "post": { "summary": "Start a run",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": {
+          "type": "object", "required": ["script"], "additionalProperties": false,
+          "properties": { "script": { "type": "string" }, "params": { "type": "object" } } } } } },
+        "responses": {
+          "201": { "description": "Run", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Run" } } } },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" } } }
+    },
+    "/runs/{id}": {
+      "get": { "summary": "Run detail", "parameters": [{ "$ref": "#/components/parameters/runId" }],
+        "responses": { "200": { "description": "Run", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Run" } } } }, "404": { "$ref": "#/components/responses/Problem" } } }
+    },
+    "/runs/{id}/stop": {
+      "post": { "summary": "Graceful stop (SIGTERM, then SIGKILL after stop_grace); cancels queued runs", "parameters": [{ "$ref": "#/components/parameters/runId" }],
+        "responses": { "202": { "description": "Run" }, "404": { "$ref": "#/components/responses/Problem" }, "409": { "$ref": "#/components/responses/Problem" } } }
+    },
+    "/runs/{id}/kill": {
+      "post": { "summary": "Immediate SIGKILL", "parameters": [{ "$ref": "#/components/parameters/runId" }],
+        "responses": { "202": { "description": "Run" }, "404": { "$ref": "#/components/responses/Problem" }, "409": { "$ref": "#/components/responses/Problem" } } }
+    },
+    "/runs/{id}/output": {
+      "get": { "summary": "Output. text/plain: full log. text/event-stream: `output` events {s,t,ts} with id = byte offset (resume with Last-Event-ID or ?from=), then one `end` event with the Run.",
+        "parameters": [{ "$ref": "#/components/parameters/runId" }, { "name": "from", "in": "query", "schema": { "type": "integer" } }],
+        "responses": { "200": { "description": "text/plain or text/event-stream" }, "404": { "$ref": "#/components/responses/Problem" } } }
+    },
+    "/events": { "get": { "summary": "SSE stream of `run` events (Run JSON) whenever a run changes state", "responses": { "200": { "description": "text/event-stream" } } } },
+    "/admin/config": { "get": { "summary": "Config load status and validation errors", "responses": { "200": { "description": "{ scripts, errors[], loaded_at }" } } } }
+  },
+  "components": {
+    "parameters": {
+      "scriptId": { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
+      "runId": { "name": "id", "in": "path", "required": true, "schema": { "type": "string", "description": "ULID" } }
+    },
+    "responses": {
+      "Problem": { "description": "RFC 9457 problem", "content": { "application/problem+json": { "schema": {
+        "type": "object", "properties": { "type": { "type": "string" }, "title": { "type": "string" }, "status": { "type": "integer" },
+        "detail": { "type": "string" }, "errors": { "type": "object", "additionalProperties": { "type": "string" } } } } } } }
+    },
+    "schemas": {
+      "RunState": { "type": "string", "enum": ["pending", "queued", "starting", "running", "succeeded", "failed", "stopped", "killed", "timed_out", "lost", "cancelled", "skipped"] },
+      "Run": { "type": "object", "properties": {
+        "id": { "type": "string" }, "script_id": { "type": "string" }, "script_name": { "type": "string" }, "config_hash": { "type": "string" },
+        "state": { "$ref": "#/components/schemas/RunState" }, "trigger": { "type": "string" }, "user": { "type": "string" },
+        "concurrency_key": { "type": ["string", "null"] }, "params": { "type": "object", "description": "secrets masked" },
+        "display_argv": { "type": "array", "items": { "type": "string" } },
+        "created_at": { "type": "integer" }, "started_at": { "type": ["integer", "null"] }, "ended_at": { "type": ["integer", "null"] },
+        "exit_code": { "type": ["integer", "null"] }, "signal": { "type": ["integer", "null"] }, "truncated": { "type": "boolean" }, "error": { "type": ["string", "null"] } } }
+    }
+  }
+}
