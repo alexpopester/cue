@@ -335,3 +335,56 @@ fn auth_config_modes() {
     fs::write(d.0.join("server.toml"), "[auth]\nsession_idle = \"soon\"\n").unwrap();
     assert!(ServerConfig::load(&d.0).is_err());
 }
+
+#[test]
+fn oidc_config() {
+    let d = TempDir::new();
+    fs::write(d.0.join("secret"), "s3cret\n").unwrap();
+    fs::write(
+        d.0.join("server.toml"),
+        "public_url = \"https://cue.example.com/\"\n[auth]\nmode = \"oidc\"\n[auth.oidc]\nissuer = \"https://idp.example.com/realms/ops\"\nclient_id = \"cue\"\nclient_secret_file = \"secret\"\n",
+    )
+    .unwrap();
+    let cfg = ServerConfig::load(&d.0).unwrap();
+    assert_eq!(cfg.auth.mode, AuthMode::Oidc);
+    let o = &cfg.auth.oidc;
+    assert_eq!(o.username_claim, "preferred_username");
+    assert_eq!(o.groups_claim, "groups");
+    assert_eq!(o.scopes, vec!["openid", "profile", "email", "groups"]);
+    assert_eq!(o.token_auth, TokenAuth::Basic);
+    assert_eq!(o.display_name, "single sign-on");
+    // Secrets are read from the file (relative to the config dir), trimmed.
+    assert_eq!(o.client_secret.as_deref(), Some("s3cret"));
+    assert_eq!(
+        cfg.oidc_redirect_uri().as_deref(),
+        Some("https://cue.example.com/api/v1/auth/oidc/callback")
+    );
+
+    let bad = |extra: &str, needle: &str| {
+        fs::write(d.0.join("server.toml"), extra).unwrap();
+        let e = ServerConfig::load(&d.0).unwrap_err();
+        assert!(e.contains(needle), "{e:?} should mention {needle:?}");
+    };
+    let base = "[auth]\nmode = \"oidc\"\n[auth.oidc]\nissuer = \"https://idp.example.com\"\nclient_id = \"cue\"\nclient_secret = \"x\"\n";
+    bad(base, "public_url");
+    bad(
+        "public_url = \"https://c\"\n[auth]\nmode = \"oidc\"\n[auth.oidc]\nclient_id = \"cue\"\nclient_secret = \"x\"\n",
+        "issuer",
+    );
+    bad(
+        "public_url = \"https://c\"\n[auth]\nmode = \"oidc\"\n[auth.oidc]\nissuer = \"https://i\"\nclient_id = \"cue\"\n",
+        "client_secret",
+    );
+    // Plain-HTTP issuers only on loopback (tests, local IdPs) unless forced.
+    bad(
+        "public_url = \"https://c\"\n[auth]\nmode = \"oidc\"\n[auth.oidc]\nissuer = \"http://idp.example.com\"\nclient_id = \"cue\"\nclient_secret = \"x\"\n",
+        "https",
+    );
+    fs::write(
+        d.0.join("server.toml"),
+        "public_url = \"http://127.0.0.1:7070\"\n[auth]\nmode = \"oidc\"\n[auth.oidc]\nissuer = \"http://127.0.0.1:9999\"\nclient_id = \"cue\"\nclient_secret = \"x\"\ntoken_auth = \"post\"\n",
+    )
+    .unwrap();
+    let cfg = ServerConfig::load(&d.0).unwrap();
+    assert_eq!(cfg.auth.oidc.token_auth, TokenAuth::Post);
+}

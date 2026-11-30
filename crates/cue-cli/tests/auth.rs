@@ -457,3 +457,27 @@ fn validate_checks_access_toml() {
     assert!(!ok);
     assert!(err.contains("access.toml") && err.contains("fly"), "{err}");
 }
+
+#[cfg(not(feature = "oidc"))]
+#[test]
+fn oidc_mode_needs_the_feature() {
+    let dir = std::env::temp_dir().join(format!("cue-nooidc-{}", cue_core::ids::RunId::new()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("server.toml"),
+        format!(
+            "data_dir = \"{}\"\npublic_url = \"http://cue.test\"\n[auth]\nmode = \"oidc\"\n[auth.oidc]\nissuer = \"http://127.0.0.1:9\"\nclient_id = \"cue\"\nclient_secret = \"x\"\n",
+            dir.join("data").display()
+        ),
+    )
+    .unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_cue"))
+        .args(["serve", "--listen", "127.0.0.1:0", "--config"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("--features oidc"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

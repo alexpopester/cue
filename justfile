@@ -1,5 +1,9 @@
 # Build the web UI, then the release binary (which embeds web/build).
+# Includes OIDC login; `build-minimal` leaves it (and its TLS stack) out.
 build: web
+    cargo build --release --locked --features oidc
+
+build-minimal: web
     cargo build --release --locked
 
 web:
@@ -14,9 +18,11 @@ dev-web:
 check:
     cargo fmt --check
     cargo clippy --locked --all-targets -- -D warnings
+    cargo clippy --locked --all-targets --all-features -- -D warnings
     cargo test --locked
+    cargo test --locked --all-features
     cargo run --locked -q -p cue-cli -- validate --config examples/config
     cd web && pnpm check && pnpm test
 
 deny:
-    cargo deny check
+    cargo deny --all-features check

@@ -822,6 +822,7 @@ pub struct AuthConfig {
     /// logged in interactively for this many days (DESIGN §10.3).
     pub token_inactivity_days: u32,
     pub proxy: ProxyAuthConfig,
+    pub oidc: OidcConfig,
 }
 
 impl Default for AuthConfig {
@@ -834,6 +835,7 @@ impl Default for AuthConfig {
             token_max_days: 365,
             token_inactivity_days: 30,
             proxy: ProxyAuthConfig::default(),
+            oidc: OidcConfig::default(),
         }
     }
 }
@@ -858,6 +860,135 @@ impl Default for ProxyAuthConfig {
     }
 }
 
+/// How Cue authenticates to the IdP's token endpoint.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenAuth {
+    /// `client_secret_basic` (HTTP Basic). The OIDC default.
+    #[default]
+    Basic,
+    /// `client_secret_post` (form fields).
+    Post,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct OidcConfig {
+    /// Issuer URL; discovery is `<issuer>/.well-known/openid-configuration`.
+    pub issuer: String,
+    pub client_id: String,
+    /// Prefer `client_secret_file`; this field is for quick tests.
+    pub client_secret: Option<String>,
+    pub client_secret_file: Option<PathBuf>,
+    pub scopes: Vec<String>,
+    /// Claim used as the Cue username (falls back to `sub`).
+    pub username_claim: String,
+    /// Claim holding group names (array or comma-separated string). Read
+    /// from the ID token, or from userinfo when the ID token lacks it.
+    pub groups_claim: String,
+    /// Shown on the login button: "Log in with <display_name>".
+    pub display_name: String,
+    pub token_auth: TokenAuth,
+    /// Extra PEM CA certificates for an IdP with a private CA.
+    pub ca_file: Option<PathBuf>,
+    /// Allow a plain-HTTP issuer that isn't on loopback. Never in production.
+    pub allow_insecure_http: bool,
+}
+
+impl Default for OidcConfig {
+    fn default() -> Self {
+        Self {
+            issuer: String::new(),
+            client_id: String::new(),
+            client_secret: None,
+            client_secret_file: None,
+            scopes: ["openid", "profile", "email", "groups"]
+                .map(String::from)
+                .to_vec(),
+            username_claim: "preferred_username".into(),
+            groups_claim: "groups".into(),
+            display_name: "single sign-on".into(),
+            token_auth: TokenAuth::Basic,
+            ca_file: None,
+            allow_insecure_http: false,
+        }
+    }
+}
+
+fn is_loopback_url(url: &str) -> bool {
+    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+    let host = rest.split(['/', '?']).next().unwrap_or("");
+    let host = host.rsplit_once('@').map(|(_, h)| h).unwrap_or(host);
+    let host = if host.starts_with('[') {
+        host.split(']').next().unwrap_or("").trim_start_matches('[')
+    } else {
+        host.split(':').next().unwrap_or("")
+    };
+    host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+impl OidcConfig {
+    /// Validate and load the client secret (relative paths resolve against
+    /// the config dir).
+    fn finish(&mut self, config_dir: &Path, public_url: Option<&str>) -> Result<(), String> {
+        if public_url.is_none_or(str::is_empty) {
+            return Err(
+                "auth.mode = \"oidc\" requires public_url (the callback URL is built from it)"
+                    .into(),
+            );
+        }
+        let issuer = self.issuer.trim_end_matches('/').to_string();
+        if issuer.is_empty() {
+            return Err("auth.oidc.issuer is required".into());
+        }
+        let https = issuer.starts_with("https://");
+        let http = issuer.starts_with("http://");
+        if !https && !(http && (is_loopback_url(&issuer) || self.allow_insecure_http)) {
+            return Err(format!(
+                "auth.oidc.issuer must be an https URL (got {issuer:?}; plain http is only allowed on loopback)"
+            ));
+        }
+        self.issuer = issuer;
+        if self.client_id.is_empty() {
+            return Err("auth.oidc.client_id is required".into());
+        }
+        if let Some(file) = &self.client_secret_file {
+            let p = if file.is_absolute() {
+                file.clone()
+            } else {
+                config_dir.join(file)
+            };
+            let s = std::fs::read_to_string(&p)
+                .map_err(|e| format!("auth.oidc.client_secret_file {}: {e}", p.display()))?;
+            self.client_secret = Some(s.trim().to_string());
+        }
+        if self.client_secret.as_deref().is_none_or(str::is_empty) {
+            return Err("auth.oidc needs client_secret_file (or client_secret)".into());
+        }
+        if let Some(ca) = &self.ca_file
+            && !ca.is_absolute()
+        {
+            self.ca_file = Some(config_dir.join(ca));
+        }
+        if !self.scopes.iter().any(|s| s == "openid") {
+            self.scopes.insert(0, "openid".into());
+        }
+        Ok(())
+    }
+}
+
+impl ServerConfig {
+    /// The OIDC redirect URI registered with the IdP.
+    pub fn oidc_redirect_uri(&self) -> Option<String> {
+        self.public_url
+            .as_deref()
+            .map(|u| format!("{}/api/v1/auth/oidc/callback", u.trim_end_matches('/')))
+    }
+}
+
 fn de_duration<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
     let s = String::deserialize(d)?;
     units::parse_duration(&s).map_err(serde::de::Error::custom)
@@ -873,6 +1004,9 @@ pub enum AuthMode {
     Local,
     /// Trust identity headers from a reverse proxy (oauth2-proxy, Authelia).
     Proxy,
+    /// OpenID Connect login (Keycloak, Authelia, Authentik, ...). Needs the
+    /// `oidc` cargo feature at runtime.
+    Oidc,
 }
 
 impl AuthMode {
@@ -881,6 +1015,7 @@ impl AuthMode {
             AuthMode::None => "none",
             AuthMode::Local => "local",
             AuthMode::Proxy => "proxy",
+            AuthMode::Oidc => "oidc",
         }
     }
 }
@@ -927,6 +1062,13 @@ impl ServerConfig {
                          (otherwise anyone could send identity headers)",
                         path.display()
                     ));
+                }
+                let mut cfg = cfg;
+                if cfg.auth.mode == AuthMode::Oidc {
+                    cfg.auth
+                        .oidc
+                        .finish(config_dir, cfg.public_url.as_deref())
+                        .map_err(|e| format!("{}: {e}", path.display()))?;
                 }
                 Ok(cfg)
             }

@@ -61,3 +61,10 @@ test('loginPath carries the current location', async () => {
 	assert.equal(loginPath('/', ''), '/login');
 	assert.equal(loginPath('/login', '?next=/x'), '/login?next=%2Fx');
 });
+
+test('oidcLoginHref sends the browser to the server-side OIDC start', async () => {
+	const { oidcLoginHref } = await import('./format.ts');
+	assert.equal(oidcLoginHref('/'), '/api/v1/auth/oidc/login');
+	assert.equal(oidcLoginHref('/runs?state=failed'), '/api/v1/auth/oidc/login?next=%2Fruns%3Fstate%3Dfailed');
+	assert.equal(oidcLoginHref('//evil.example'), '/api/v1/auth/oidc/login');
+});

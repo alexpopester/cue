@@ -314,7 +314,7 @@ fn identify(st: &AppState, req: &Request) -> Result<Option<Identity>, Unauthoriz
     match auth.mode() {
         AuthMode::None => unreachable!(),
         // 2. Session cookie.
-        AuthMode::Local => {
+        AuthMode::Local | AuthMode::Oidc => {
             let Some(secret) = cookie_value(headers, COOKIE).filter(|s| !s.is_empty()) else {
                 return Ok(None);
             };
@@ -409,7 +409,13 @@ fn identify(st: &AppState, req: &Request) -> Result<Option<Identity>, Unauthoriz
 fn is_public(path: &str) -> bool {
     matches!(
         path,
-        "" | "/" | "/openapi.json" | "/auth/info" | "/auth/login" | "/auth/logout"
+        "" | "/"
+            | "/openapi.json"
+            | "/auth/info"
+            | "/auth/login"
+            | "/auth/logout"
+            | "/auth/oidc/login"
+            | "/auth/oidc/callback"
     )
 }
 

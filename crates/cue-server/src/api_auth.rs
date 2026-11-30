@@ -22,7 +22,7 @@ use crate::secret;
 use crate::store::{TokenKind, TokenRow};
 
 pub fn routes() -> Router<Arc<AppState>> {
-    Router::new()
+    let r = Router::new()
         .route("/auth/info", get(info))
         .route("/auth/login", post(login))
         .route("/auth/logout", post(logout))
@@ -34,7 +34,12 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/admin/users", get(admin_users))
         .route("/admin/tokens", get(admin_tokens))
         .route("/admin/tokens/{id}", delete(admin_revoke_token))
-        .route("/admin/audit", get(admin_audit))
+        .route("/admin/audit", get(admin_audit));
+    #[cfg(feature = "oidc")]
+    let r = r
+        .route("/auth/oidc/login", get(oidc_flow::login))
+        .route("/auth/oidc/callback", get(oidc_flow::callback));
+    r
 }
 
 fn me_view(st: &AppState, id: &Identity) -> J {
@@ -56,6 +61,8 @@ async fn info(
     ok(json!({
         "mode": st.auth.mode().as_str(),
         "password_login": st.auth.mode() == AuthMode::Local,
+        "oidc_login": st.auth.mode() == AuthMode::Oidc,
+        "oidc_display_name": (st.auth.mode() == AuthMode::Oidc).then(|| st.auth.cfg.oidc.display_name.clone()),
         "user": id.map(|Extension(id)| me_view(&st, &id)),
     }))
 }
@@ -372,4 +379,174 @@ async fn admin_audit(
         .list_audit(q.limit.unwrap_or(100), q.cursor.as_deref())
         .map_err(internal)?;
     ok(serde_json::to_value(page).map_err(internal)?)
+}
+
+/// The browser side of OIDC login: redirect to the IdP, handle the callback.
+#[cfg(feature = "oidc")]
+mod oidc_flow {
+    use super::*;
+    use crate::oidc::{self, STATE_COOKIE};
+    use crate::store::UserKind;
+    use axum::http::HeaderMap;
+
+    fn state_cookie(st: &AppState, value: &str, max_age: u32) -> String {
+        format!(
+            "{STATE_COOKIE}={value}; Path=/api/v1/auth/oidc; HttpOnly; SameSite=Lax; Max-Age={max_age}{}",
+            if st.auth.secure_cookies {
+                "; Secure"
+            } else {
+                ""
+            }
+        )
+    }
+
+    fn redirect(location: &str, cookies: &[String]) -> Response {
+        let mut h = HeaderMap::new();
+        if let Ok(v) = location.parse() {
+            h.insert(header::LOCATION, v);
+        }
+        for c in cookies {
+            if let Ok(v) = c.parse() {
+                h.append(header::SET_COOKIE, v);
+            }
+        }
+        h.insert(
+            header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+        (StatusCode::FOUND, h).into_response()
+    }
+
+    /// Back to the login page with a message (and the state cookie cleared).
+    fn fail(st: &AppState, msg: &str) -> Response {
+        let msg: String = msg.chars().take(200).collect();
+        redirect(
+            &format!("/login?error={}", oidc::form_encode(&msg)),
+            &[state_cookie(st, "", 0)],
+        )
+    }
+
+    pub async fn login(State(st): State<Arc<AppState>>, req: Request) -> Response {
+        let Some(o) = &st.oidc else {
+            return problem(
+                StatusCode::NOT_FOUND,
+                "Not found",
+                "OIDC login is not enabled",
+            );
+        };
+        let q = req.uri().query().unwrap_or("");
+        let next = oidc::safe_next(oidc::query_param(q, "next").as_deref());
+        match o.begin(next).await {
+            Ok((state, url)) => redirect(&url, &[state_cookie(&st, &state, 600)]),
+            Err(e) => {
+                crate::warn!("oidc: cannot start login: {e}");
+                fail(
+                    &st,
+                    "The identity provider is unavailable. Try again later.",
+                )
+            }
+        }
+    }
+
+    pub async fn callback(State(st): State<Arc<AppState>>, req: Request) -> Response {
+        let Some(o) = &st.oidc else {
+            return problem(
+                StatusCode::NOT_FOUND,
+                "Not found",
+                "OIDC login is not enabled",
+            );
+        };
+        let q = req.uri().query().unwrap_or("").to_string();
+        let qp = |k: &str| oidc::query_param(&q, k);
+        let ip = auth::peer_ip(&req).map(|i| i.to_string());
+        let ua = req
+            .headers()
+            .get(header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .map(String::from);
+        let now = cue_core::now_ms();
+        let failed = |reason: &str| {
+            let _ = st.store.audit(
+                now,
+                "-",
+                "login.failed",
+                None,
+                json!({"via": "oidc", "reason": reason, "ip": ip}),
+            );
+        };
+
+        if let Some(err) = qp("error") {
+            let msg = qp("error_description").unwrap_or(err);
+            failed(&msg);
+            return fail(&st, &format!("The identity provider said: {msg}"));
+        }
+        let state = qp("state").unwrap_or_default();
+        // The state must belong to this browser (prevents login CSRF).
+        let bound = auth::cookie_value(req.headers(), STATE_COOKIE)
+            .is_some_and(|c| !state.is_empty() && secret::ct_eq(c, &state));
+        if !bound {
+            failed("state mismatch");
+            return fail(
+                &st,
+                "This login didn't start in this browser. Please try again.",
+            );
+        }
+        let Some(code) = qp("code") else {
+            failed("no code");
+            return fail(&st, "The identity provider sent no authorization code.");
+        };
+        let (who, next) = match o.finish(&state, &code).await {
+            Ok(v) => v,
+            Err(e) => {
+                crate::warn!("oidc: login failed: {e}");
+                failed(&e);
+                return fail(&st, &format!("Login failed: {e}"));
+            }
+        };
+        let user =
+            match st
+                .store
+                .upsert_external_user(&who.username, UserKind::Oidc, &who.groups, now)
+            {
+                Ok(u) => u,
+                Err(e) => {
+                    crate::warn!("oidc: storing user: {e}");
+                    return fail(&st, "Login failed: internal error");
+                }
+            };
+        if user.disabled {
+            failed("user disabled");
+            return fail(&st, "Your Cue account is disabled.");
+        }
+        if who.display_name.is_some() && who.display_name != user.display_name {
+            let _ = st
+                .store
+                .set_display_name(user.id, who.display_name.as_deref());
+        }
+        let (secret_value, session) = match auth::new_session(&st, user.id, ip.clone(), ua) {
+            Ok(v) => v,
+            Err(e) => {
+                crate::warn!("oidc: creating session: {e}");
+                return fail(&st, "Login failed: internal error");
+            }
+        };
+        let id = Identity {
+            principal: st.auth.access().principal(&user.username, &who.groups),
+            user: user.username.clone(),
+            user_id: Some(user.id),
+            display_name: who.display_name.clone(),
+            via: Via::Session {
+                id_hash: session.id_hash,
+                csrf: session.csrf,
+            },
+        };
+        audit(&st, &id, "login", None, json!({"via": "oidc", "ip": ip}));
+        redirect(
+            &next,
+            &[
+                st.auth.session_cookie(&secret_value),
+                state_cookie(&st, "", 0),
+            ],
+        )
+    }
 }
