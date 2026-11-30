@@ -67,6 +67,42 @@ curl -X POST localhost:7070/api/v1/runs -d '{"script":"deploy","params":{"env":"
 curl -N -H 'Accept: text/event-stream' localhost:7070/api/v1/runs/<id>/output   # live, resumable
 ```
 
+## Authentication
+
+Set `auth.mode` in `server.toml`:
+
+| Mode | Use it when |
+|---|---|
+| `none` (default) | Single user on your own machine. Everyone is admin, and Cue refuses to listen on anything but loopback. |
+| `local` | Users and passwords managed by Cue: `cue user add alice`. |
+| `proxy` | Behind oauth2-proxy or Authelia forward-auth (for Keycloak, Authelia, Google…). Cue trusts `X-Forwarded-User` / `X-Forwarded-Groups` only from `auth.proxy.trusted_proxies`. |
+
+```toml
+# server.toml
+public_url = "https://cue.example.com"   # https => Secure cookies
+[auth]
+mode = "local"
+```
+
+Who can do what lives in `access.toml`, and the default is to deny:
+
+```toml
+[groups]
+ops = ["alice", "bob"]
+
+[[grant]]
+groups = ["ops"]
+tags = ["deploy"]                  # or scripts = ["deploy"], or scripts = ["*"]
+permissions = ["view", "run", "view_runs:all", "stop_runs:own"]
+
+[admins]
+users = ["alice"]
+```
+
+API tokens: create personal tokens on the Profile page, or service tokens for CI with
+`cue token create --service --name ci --scripts deploy --perms view,run`. Send them as
+`Authorization: Bearer cue_…`.
+
 ## Development
 
 ```sh

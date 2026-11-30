@@ -189,3 +189,49 @@ fn reopening_a_file_db_keeps_data_and_migrations_are_idempotent() {
     assert!(s.get_run(r.id).unwrap().is_some());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn list_runs_visibility() {
+    let s = Store::open_memory().unwrap();
+    let mk = |script: &str, user: &str| {
+        let mut r = row(script, RunState::Succeeded);
+        r.user = user.into();
+        s.insert_run(&r).unwrap();
+        r.id
+    };
+    let a = mk("deploy", "alice");
+    let _b = mk("deploy", "bob");
+    let c = mk("logs", "bob");
+    let _d = mk("secret", "alice");
+    let page = s
+        .list_runs(&RunFilter {
+            visible: Some(Visibility {
+                all_scripts: vec!["logs".into()],
+                own_scripts: vec!["deploy".into()],
+                user: "alice".into(),
+            }),
+            limit: 50,
+            ..Default::default()
+        })
+        .unwrap();
+    let ids: Vec<_> = page.items.iter().map(|r| r.id).collect();
+    assert_eq!(ids, vec![c, a]);
+    // Nothing visible means nothing returned (not everything).
+    let none = s
+        .list_runs(&RunFilter {
+            visible: Some(Visibility::default()),
+            limit: 50,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(none.items.is_empty());
+    // Filter by user.
+    let bobs = s
+        .list_runs(&RunFilter {
+            user: Some("bob".into()),
+            limit: 50,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(bobs.items.len(), 2);
+}

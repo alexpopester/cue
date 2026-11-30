@@ -3,6 +3,7 @@
 //! This crate does no network or process I/O; it only reads config files.
 //! See `docs/DESIGN.md` §5–§7.
 
+pub mod access;
 pub mod config;
 pub mod glob;
 pub mod hash;

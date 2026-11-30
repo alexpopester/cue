@@ -9,11 +9,12 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use cue_core::access::{Perm, PermSet};
 use cue_core::config::{ParamKind, Script, Source};
 use cue_core::ids::RunId;
 use cue_core::run::RunState;
@@ -24,9 +25,10 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::mpsc;
 
 use crate::AppState;
+use crate::auth::{Identity, can_stop_run, can_view_run};
 use crate::resolve::render_launch;
 use crate::runner::{StopError, SubmitError};
-use crate::store::{RunFilter, RunRow};
+use crate::store::{RunFilter, RunRow, Visibility};
 
 pub const OPENAPI: &str = include_str!("../../../docs/openapi.json");
 
@@ -44,6 +46,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/runs/{id}/output", get(run_output))
         .route("/events", get(events))
         .route("/admin/config", get(config_status))
+        .merge(crate::api_auth::routes())
         .fallback(|| async { problem(StatusCode::NOT_FOUND, "Not found", "no such API route") })
 }
 
@@ -66,7 +69,12 @@ impl IntoResponse for ApiError {
     }
 }
 
-fn problem_with(status: StatusCode, title: &str, detail: &str, extra: Option<J>) -> Response {
+pub(crate) fn problem_with(
+    status: StatusCode,
+    title: &str,
+    detail: &str,
+    extra: Option<J>,
+) -> Response {
     let mut body = json!({ "type": "about:blank", "title": title, "status": status.as_u16(), "detail": detail });
     if let (Some(J::Object(extra)), J::Object(b)) = (extra, &mut body) {
         b.extend(extra);
@@ -79,11 +87,19 @@ fn problem_with(status: StatusCode, title: &str, detail: &str, extra: Option<J>)
         .into_response()
 }
 
-fn problem(status: StatusCode, title: &str, detail: &str) -> Response {
+pub(crate) fn problem(status: StatusCode, title: &str, detail: &str) -> Response {
     problem_with(status, title, detail, None)
 }
 
-fn not_found(what: &str) -> ApiError {
+pub(crate) fn unauthorized(detail: &str) -> Response {
+    problem(StatusCode::UNAUTHORIZED, "Unauthorized", detail)
+}
+
+pub(crate) fn forbidden(detail: &str) -> ApiError {
+    ApiError::from(problem(StatusCode::FORBIDDEN, "Forbidden", detail))
+}
+
+pub(crate) fn not_found(what: &str) -> ApiError {
     ApiError::from(problem(
         StatusCode::NOT_FOUND,
         "Not found",
@@ -91,7 +107,7 @@ fn not_found(what: &str) -> ApiError {
     ))
 }
 
-fn internal(e: impl std::fmt::Display) -> ApiError {
+pub(crate) fn internal(e: impl std::fmt::Display) -> ApiError {
     crate::warn!("internal error: {e}");
     ApiError::from(problem(
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -100,9 +116,9 @@ fn internal(e: impl std::fmt::Display) -> ApiError {
     ))
 }
 
-type ApiResult<T> = Result<T, ApiError>;
+pub(crate) type ApiResult<T> = Result<T, ApiError>;
 
-fn json_resp(status: StatusCode, v: J) -> Response {
+pub(crate) fn json_resp(status: StatusCode, v: J) -> Response {
     (
         status,
         [(header::CONTENT_TYPE, "application/json")],
@@ -111,11 +127,11 @@ fn json_resp(status: StatusCode, v: J) -> Response {
         .into_response()
 }
 
-fn ok(v: J) -> ApiResult<Response> {
+pub(crate) fn ok(v: J) -> ApiResult<Response> {
     Ok(json_resp(StatusCode::OK, v))
 }
 
-fn parse_body<T: for<'de> Deserialize<'de>>(body: &Bytes) -> ApiResult<T> {
+pub(crate) fn parse_body<T: for<'de> Deserialize<'de>>(body: &Bytes) -> ApiResult<T> {
     let src = if body.is_empty() {
         &b"{}"[..]
     } else {
@@ -209,19 +225,72 @@ async fn openapi() -> Response {
     ([(header::CONTENT_TYPE, "application/json")], OPENAPI).into_response()
 }
 
-async fn list_scripts(State(st): State<Arc<AppState>>) -> ApiResult<Response> {
+/// A script `id` may see (`view`), or 404 so hidden scripts look missing.
+fn visible_script(
+    st: &AppState,
+    id: &Identity,
+    script_id: &str,
+) -> ApiResult<(Arc<Script>, PermSet)> {
     let loaded = st.loaded();
-    let items: Vec<J> = loaded.scripts.values().map(|s| script_summary(s)).collect();
+    let script = loaded
+        .scripts
+        .get(script_id)
+        .cloned()
+        .ok_or_else(|| not_found("script"))?;
+    let perms = st.auth.perms(id, &script);
+    if !perms.has(Perm::View) {
+        return Err(not_found("script"));
+    }
+    Ok((script, perms))
+}
+
+/// A run `id` may see, or 404.
+fn visible_run(st: &AppState, id: &Identity, run_id: &str) -> ApiResult<RunRow> {
+    let run_id = parse_run_id(run_id)?;
+    let row = st
+        .store
+        .get_run(run_id)
+        .map_err(internal)?
+        .ok_or_else(|| not_found("run"))?;
+    if !can_view_run(st, id, &row) {
+        return Err(not_found("run"));
+    }
+    Ok(row)
+}
+
+fn run_view_for(st: &AppState, id: &Identity, r: &RunRow) -> J {
+    let mut v = run_view(r);
+    if let J::Object(m) = &mut v {
+        m.insert("can_stop".into(), json!(can_stop_run(st, id, r)));
+    }
+    v
+}
+
+async fn list_scripts(
+    State(st): State<Arc<AppState>>,
+    Extension(id): Extension<Identity>,
+) -> ApiResult<Response> {
+    let loaded = st.loaded();
+    let items: Vec<J> = loaded
+        .scripts
+        .values()
+        .filter(|s| st.auth.perms(&id, s).has(Perm::View))
+        .map(|s| script_summary(s))
+        .collect();
     ok(json!({ "items": items }))
 }
 
 async fn get_script(
     State(st): State<Arc<AppState>>,
-    Path(id): Path<String>,
+    Extension(id): Extension<Identity>,
+    Path(script_id): Path<String>,
 ) -> ApiResult<Response> {
-    let loaded = st.loaded();
-    let s = loaded.scripts.get(&id).ok_or_else(|| not_found("script"))?;
-    ok(script_detail(s))
+    let (s, perms) = visible_script(&st, &id, &script_id)?;
+    let mut v = script_detail(&s);
+    if let J::Object(m) = &mut v {
+        m.insert("permissions".into(), json!(perms.names()));
+    }
+    ok(v)
 }
 
 #[derive(Deserialize)]
@@ -233,16 +302,16 @@ struct ResolveReq {
 
 async fn resolve(
     State(st): State<Arc<AppState>>,
-    Path(id): Path<String>,
+    Extension(id): Extension<Identity>,
+    Path(script_id): Path<String>,
     body: Bytes,
 ) -> ApiResult<Response> {
     let req: ResolveReq = parse_body(&body)?;
-    let script = st
-        .loaded()
-        .scripts
-        .get(&id)
-        .cloned()
-        .ok_or_else(|| not_found("script"))?;
+    let (script, perms) = visible_script(&st, &id, &script_id)?;
+    // Resolving can execute command sources, so it needs `run`.
+    if !perms.has(Perm::Run) {
+        return Err(forbidden("you may view this script but not run it"));
+    }
     let r = st.resolver.resolve(&script, &req.values).await;
     ok(serde_json::to_value(&r).map_err(internal)?)
 }
@@ -255,14 +324,17 @@ struct CreateRun {
     params: serde_json::Map<String, J>,
 }
 
-async fn create_run(State(st): State<Arc<AppState>>, body: Bytes) -> ApiResult<Response> {
+async fn create_run(
+    State(st): State<Arc<AppState>>,
+    Extension(id): Extension<Identity>,
+    body: Bytes,
+) -> ApiResult<Response> {
     let req: CreateRun = parse_body(&body)?;
+    let (script, perms) = visible_script(&st, &id, &req.script)?;
+    if !perms.has(Perm::Run) {
+        return Err(forbidden("you may view this script but not run it"));
+    }
     let loaded = st.loaded();
-    let script = loaded
-        .scripts
-        .get(&req.script)
-        .cloned()
-        .ok_or_else(|| not_found("script"))?;
     let unknown: Vec<&String> = req
         .params
         .keys()
@@ -297,12 +369,22 @@ async fn create_run(State(st): State<Arc<AppState>>, body: Bytes) -> ApiResult<R
             &e,
         ))
     })?;
+    let trigger = if id.is_token() { "api" } else { "manual" };
     match st
         .runner
-        .submit(&script, launch, "anonymous", "manual", &loaded)
+        .submit(&script, launch, &id.user, trigger, &loaded)
         .await
     {
-        Ok(row) => Ok(json_resp(StatusCode::CREATED, run_view(&row))),
+        Ok(row) => {
+            audit(
+                &st,
+                &id,
+                "run.create",
+                Some(&row.id.to_string()),
+                json!({"script": row.script_id}),
+            );
+            Ok(json_resp(StatusCode::CREATED, run_view_for(&st, &id, &row)))
+        }
         Err(SubmitError::LimitReached(msg)) => Err(ApiError::from(problem(
             StatusCode::CONFLICT,
             "Concurrency limit reached",
@@ -316,13 +398,35 @@ async fn create_run(State(st): State<Arc<AppState>>, body: Bytes) -> ApiResult<R
 struct ListQuery {
     script: Option<String>,
     state: Option<String>,
+    user: Option<String>,
     q: Option<String>,
     cursor: Option<String>,
     limit: Option<usize>,
 }
 
+/// Which runs `id` may list (None = all).
+fn visibility(st: &AppState, id: &Identity) -> Option<Visibility> {
+    if id.admin() {
+        return None;
+    }
+    let mut v = Visibility {
+        user: id.user.clone(),
+        ..Default::default()
+    };
+    for s in st.loaded().scripts.values() {
+        let p = st.auth.perms(id, s);
+        if p.has(Perm::ViewRunsAll) {
+            v.all_scripts.push(s.id.to_string());
+        } else if p.has(Perm::ViewRunsOwn) {
+            v.own_scripts.push(s.id.to_string());
+        }
+    }
+    Some(v)
+}
+
 async fn list_runs(
     State(st): State<Arc<AppState>>,
+    Extension(id): Extension<Identity>,
     Query(q): Query<ListQuery>,
 ) -> ApiResult<Response> {
     let state = match q.state.as_deref() {
@@ -341,28 +445,48 @@ async fn list_runs(
             script: q.script.filter(|s| !s.is_empty()),
             state,
             q: q.q.filter(|s| !s.is_empty()),
+            user: q.user.filter(|s| !s.is_empty()),
             cursor: q.cursor.filter(|s| !s.is_empty()),
             limit: q.limit.unwrap_or(50),
+            visible: visibility(&st, &id),
         })
         .map_err(internal)?;
-    let items: Vec<J> = page.items.iter().map(run_view).collect();
+    let items: Vec<J> = page
+        .items
+        .iter()
+        .map(|r| run_view_for(&st, &id, r))
+        .collect();
     ok(json!({ "items": items, "next_cursor": page.next_cursor }))
 }
 
-async fn get_run(State(st): State<Arc<AppState>>, Path(id): Path<String>) -> ApiResult<Response> {
-    let id = parse_run_id(&id)?;
-    let row = st
-        .store
-        .get_run(id)
-        .map_err(internal)?
-        .ok_or_else(|| not_found("run"))?;
-    ok(run_view(&row))
+async fn get_run(
+    State(st): State<Arc<AppState>>,
+    Extension(id): Extension<Identity>,
+    Path(run_id): Path<String>,
+) -> ApiResult<Response> {
+    let row = visible_run(&st, &id, &run_id)?;
+    ok(run_view_for(&st, &id, &row))
 }
 
-async fn stop_impl(st: Arc<AppState>, id: String, kill: bool) -> ApiResult<Response> {
-    let id = parse_run_id(&id)?;
-    match st.runner.stop(id, kill).await {
-        Ok(row) => Ok(json_resp(StatusCode::ACCEPTED, run_view(&row))),
+async fn stop_impl(
+    st: Arc<AppState>,
+    id: Identity,
+    run_id: String,
+    kill: bool,
+) -> ApiResult<Response> {
+    let row = visible_run(&st, &id, &run_id)?;
+    if !can_stop_run(&st, &id, &row) {
+        return Err(forbidden("you may not stop this run"));
+    }
+    match st.runner.stop(row.id, kill).await {
+        Ok(row) => {
+            let action = if kill { "run.kill" } else { "run.stop" };
+            audit(&st, &id, action, Some(&row.id.to_string()), json!({}));
+            Ok(json_resp(
+                StatusCode::ACCEPTED,
+                run_view_for(&st, &id, &row),
+            ))
+        }
         Err(StopError::NotFound) => Err(not_found("run")),
         Err(StopError::Conflict(m)) => Err(ApiError::from(problem(
             StatusCode::CONFLICT,
@@ -373,15 +497,45 @@ async fn stop_impl(st: Arc<AppState>, id: String, kill: bool) -> ApiResult<Respo
     }
 }
 
-async fn stop_run(State(st): State<Arc<AppState>>, Path(id): Path<String>) -> ApiResult<Response> {
-    stop_impl(st, id, false).await
+async fn stop_run(
+    State(st): State<Arc<AppState>>,
+    Extension(id): Extension<Identity>,
+    Path(run_id): Path<String>,
+) -> ApiResult<Response> {
+    stop_impl(st, id, run_id, false).await
 }
 
-async fn kill_run(State(st): State<Arc<AppState>>, Path(id): Path<String>) -> ApiResult<Response> {
-    stop_impl(st, id, true).await
+async fn kill_run(
+    State(st): State<Arc<AppState>>,
+    Extension(id): Extension<Identity>,
+    Path(run_id): Path<String>,
+) -> ApiResult<Response> {
+    stop_impl(st, id, run_id, true).await
 }
 
-async fn config_status(State(st): State<Arc<AppState>>) -> ApiResult<Response> {
+pub(crate) fn require_admin(id: &Identity) -> ApiResult<()> {
+    if id.admin() {
+        Ok(())
+    } else {
+        Err(forbidden("admin only"))
+    }
+}
+
+/// Best-effort audit entry; failures are logged, never fatal.
+pub(crate) fn audit(st: &AppState, id: &Identity, action: &str, target: Option<&str>, detail: J) {
+    if let Err(e) = st
+        .store
+        .audit(cue_core::now_ms(), &id.user, action, target, detail)
+    {
+        crate::warn!("audit write failed: {e}");
+    }
+}
+
+async fn config_status(
+    State(st): State<Arc<AppState>>,
+    Extension(id): Extension<Identity>,
+) -> ApiResult<Response> {
+    require_admin(&id)?;
     let loaded = st.loaded();
     ok(json!({
         "scripts": loaded.scripts.len(),
@@ -418,16 +572,12 @@ struct OutputQuery {
 
 async fn run_output(
     State(st): State<Arc<AppState>>,
+    Extension(ident): Extension<Identity>,
     Path(id): Path<String>,
     Query(q): Query<OutputQuery>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    let id = parse_run_id(&id)?;
-    let row = st
-        .store
-        .get_run(id)
-        .map_err(internal)?
-        .ok_or_else(|| not_found("run"))?;
+    let row = visible_run(&st, &ident, &id)?;
     if !wants_sse(&headers) {
         let text = tokio::fs::read(row.run_dir.join(spec::LOG))
             .await
@@ -539,7 +689,7 @@ async fn stream_output(
     }
 }
 
-async fn events(State(st): State<Arc<AppState>>) -> Response {
+async fn events(State(st): State<Arc<AppState>>, Extension(id): Extension<Identity>) -> Response {
     let mut sub = st.runner.events.subscribe();
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(64);
     tokio::spawn(async move {
@@ -547,7 +697,8 @@ async fn events(State(st): State<Arc<AppState>>) -> Response {
             tokio::select! {
                 msg = sub.recv() => match msg {
                     Ok(row) => {
-                        let ev = Event::default().event("run").data(run_view(&row).to_string());
+                        if !can_view_run(&st, &id, &row) { continue; }
+                        let ev = Event::default().event("run").data(run_view_for(&st, &id, &row).to_string());
                         if tx.send(Ok(ev)).await.is_err() { return; }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,

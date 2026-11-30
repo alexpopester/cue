@@ -36,6 +36,12 @@ impl Resp {
 
 impl Env {
     pub fn new(scripts: &[(&str, &str)]) -> Self {
+        Self::with(scripts, "", "")
+    }
+
+    /// `server_extra` is appended to server.toml (e.g. an `[auth]` table);
+    /// `access` becomes access.toml.
+    pub fn with(scripts: &[(&str, &str)], server_extra: &str, access: &str) -> Self {
         let root = std::env::temp_dir().join(format!("cue-e2e-{}", cue_core::ids::RunId::new()));
         std::fs::create_dir_all(root.join("config/scripts")).unwrap();
         for (name, body) in scripts {
@@ -48,11 +54,14 @@ impl Env {
         std::fs::write(
             root.join("config/server.toml"),
             format!(
-                "data_dir = \"{}\"\n[runner]\nmax_concurrent = 4\n",
+                "data_dir = \"{}\"\n[runner]\nmax_concurrent = 4\n{server_extra}\n",
                 root.join("data").display()
             ),
         )
         .unwrap();
+        if !access.is_empty() {
+            std::fs::write(root.join("config/access.toml"), access).unwrap();
+        }
         let mut env = Env {
             root,
             port: 0,
@@ -200,6 +209,72 @@ impl Env {
         self.data_dir().join("runs").join(id)
     }
 
+    /// Run `cue <args> --config <dir>` with `stdin`; returns (success, stdout, stderr).
+    pub fn cli(&self, args: &[&str], stdin: &str) -> (bool, String, String) {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_cue"))
+            .args(args)
+            .arg("--config")
+            .arg(self.config_dir())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+
+    pub fn add_user(&self, name: &str, password: &str) {
+        let (ok, _, err) = self.cli(&["user", "add", name], &format!("{password}\n"));
+        assert!(ok, "user add failed: {err}");
+    }
+
+    /// Log in with a password; panics on failure.
+    pub fn login(&self, user: &str, password: &str) -> Session {
+        let r = self.post(
+            "/api/v1/auth/login",
+            serde_json::json!({"username": user, "password": password}),
+        );
+        assert_eq!(r.status, 200, "login {user}: {}", r.body);
+        let cookie = r
+            .header("set-cookie")
+            .expect("set-cookie")
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let csrf = r.json()["csrf"].as_str().expect("csrf").to_string();
+        Session { cookie, csrf }
+    }
+
+    /// Request as a session (cookie + CSRF header).
+    pub fn as_session(&self, s: &Session, method: &str, path: &str, body: Option<Value>) -> Resp {
+        let body = body.map(|b| b.to_string());
+        self.request(
+            method,
+            path,
+            body.as_deref(),
+            &[("Cookie", &s.cookie), ("X-CSRF-Token", &s.csrf)],
+        )
+    }
+
+    /// Request with `Authorization: Bearer <token>`.
+    pub fn as_token(&self, token: &str, method: &str, path: &str, body: Option<Value>) -> Resp {
+        let body = body.map(|b| b.to_string());
+        let auth = format!("Bearer {token}");
+        self.request(method, path, body.as_deref(), &[("Authorization", &auth)])
+    }
+
     pub fn log(&self) -> String {
         std::fs::read_to_string(self.root.join("server.log")).unwrap_or_default()
     }
@@ -300,4 +375,11 @@ pub fn files_containing(dir: &Path, needle: &[u8]) -> Vec<PathBuf> {
         }
     }
     hits
+}
+
+#[derive(Clone, Debug)]
+pub struct Session {
+    /// `cue_session=...`
+    pub cookie: String,
+    pub csrf: String,
 }

@@ -15,6 +15,7 @@
 	let serverErrors = $state<Record<string, string>>({});
 	let touched = $state<Record<string, boolean>>({});
 	let copied = $state(false);
+	const canRun = $derived(script?.permissions?.includes('run') ?? false);
 
 	$effect(() => {
 		const sid = id;
@@ -33,7 +34,7 @@
 	// Debounced live resolution whenever values change.
 	let seq = 0;
 	$effect(() => {
-		if (!script) return;
+		if (!script || !canRun) return;
 		const snapshot = $state.snapshot(values);
 		const mine = ++seq;
 		resolving = true;
@@ -193,7 +194,8 @@
 
 		{#if submitError}<p class="error">{submitError}</p>{/if}
 		<div class="row">
-			<button type="submit" class="primary" disabled={submitting}>{submitting ? 'Starting…' : 'Run'}</button>
+			{#if !canRun}<span class="muted">You can view this script but not run it.</span>{/if}
+			<button type="submit" class="primary" disabled={submitting || !canRun}>{submitting ? 'Starting…' : 'Run'}</button>
 			<button type="button" onclick={copyLink}>{copied ? 'Copied' : 'Copy link'}</button>
 		</div>
 	</form>

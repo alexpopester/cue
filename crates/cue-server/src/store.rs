@@ -10,7 +10,8 @@ use cue_core::spec::ExitInfo;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Serialize;
 
-const MIGRATIONS: &[&str] = &[r#"
+const MIGRATIONS: &[&str] = &[
+    r#"
 CREATE TABLE runs (
     id              TEXT PRIMARY KEY,
     script_id       TEXT NOT NULL,
@@ -33,7 +34,54 @@ CREATE TABLE runs (
 );
 CREATE INDEX runs_script ON runs (script_id, id);
 CREATE INDEX runs_state ON runs (state, id);
-"#];
+"#,
+    r#"
+CREATE TABLE users (
+    id            INTEGER PRIMARY KEY,
+    username      TEXT NOT NULL UNIQUE,
+    kind          TEXT NOT NULL,
+    display_name  TEXT,
+    password_hash TEXT,
+    disabled      INTEGER NOT NULL DEFAULT 0,
+    groups        TEXT NOT NULL DEFAULT '[]',
+    created_at    INTEGER NOT NULL,
+    last_login_at INTEGER
+);
+CREATE TABLE sessions (
+    id_hash      TEXT PRIMARY KEY,
+    public_id    TEXT NOT NULL,
+    user_id      INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    csrf         TEXT NOT NULL,
+    created_at   INTEGER NOT NULL,
+    last_seen_at INTEGER NOT NULL,
+    expires_at   INTEGER NOT NULL,
+    ip           TEXT,
+    user_agent   TEXT
+);
+CREATE INDEX sessions_user ON sessions (user_id);
+CREATE TABLE api_tokens (
+    id           TEXT PRIMARY KEY,
+    kind         TEXT NOT NULL,
+    owner_id     INTEGER REFERENCES users (id) ON DELETE CASCADE,
+    name         TEXT NOT NULL,
+    hash         TEXT NOT NULL UNIQUE,
+    scope        TEXT,
+    created_at   INTEGER NOT NULL,
+    expires_at   INTEGER,
+    last_used_at INTEGER,
+    revoked_at   INTEGER
+);
+CREATE TABLE audit_events (
+    id     INTEGER PRIMARY KEY AUTOINCREMENT,
+    at     INTEGER NOT NULL,
+    actor  TEXT NOT NULL,
+    action TEXT NOT NULL,
+    target TEXT,
+    detail TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX runs_user ON runs (user, id);
+"#,
+];
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RunRow {
@@ -65,8 +113,21 @@ pub struct RunFilter {
     pub state: Option<RunState>,
     /// Case-insensitive substring of script name or user.
     pub q: Option<String>,
+    /// Exact user.
+    pub user: Option<String>,
+    /// Restrict to what the caller may see; `None` means everything (admin).
+    pub visible: Option<Visibility>,
     pub cursor: Option<String>,
     pub limit: usize,
+}
+
+/// Runs the caller may see: every run of `all_scripts`, and their own runs
+/// of `own_scripts`.
+#[derive(Debug, Default, Clone)]
+pub struct Visibility {
+    pub all_scripts: Vec<String>,
+    pub own_scripts: Vec<String>,
+    pub user: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -79,7 +140,9 @@ pub struct Store {
     conn: Mutex<Connection>,
 }
 
-type Result<T> = std::result::Result<T, rusqlite::Error>;
+/// Database error type (re-exported so the CLI needs no rusqlite dependency).
+pub type DbError = rusqlite::Error;
+type Result<T> = std::result::Result<T, DbError>;
 
 fn state_str(s: RunState) -> String {
     serde_json::to_value(s)
@@ -138,7 +201,9 @@ impl Store {
     }
 
     fn init(conn: Connection) -> Result<Self> {
-        let version: usize = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        let version = usize::try_from(version).unwrap_or(0);
         for (i, sql) in MIGRATIONS.iter().enumerate().skip(version) {
             conn.execute_batch(&format!(
                 "BEGIN; {sql}; PRAGMA user_version = {}; COMMIT;",
@@ -252,6 +317,29 @@ impl Store {
                 args.len()
             );
         }
+        if let Some(u) = &f.user {
+            args.push(u.clone());
+            sql += &format!(" AND user = ?{}", args.len());
+        }
+        if let Some(v) = &f.visible {
+            let list = |ids: &[String], args: &mut Vec<String>| -> String {
+                let marks: Vec<String> = ids
+                    .iter()
+                    .map(|id| {
+                        args.push(id.clone());
+                        format!("?{}", args.len())
+                    })
+                    .collect();
+                marks.join(",")
+            };
+            let all = list(&v.all_scripts, &mut args);
+            let own = list(&v.own_scripts, &mut args);
+            args.push(v.user.clone());
+            sql += &format!(
+                " AND (script_id IN ({all}) OR (script_id IN ({own}) AND user = ?{}))",
+                args.len()
+            );
+        }
         sql += &format!(" ORDER BY id DESC LIMIT {}", limit + 1);
         let conn = self.conn();
         let mut stmt = conn.prepare(&sql)?;
@@ -271,3 +359,7 @@ impl Store {
 #[cfg(test)]
 #[path = "store_tests.rs"]
 mod tests;
+
+#[path = "store_auth.rs"]
+mod auth;
+pub use auth::*;

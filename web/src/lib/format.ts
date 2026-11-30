@@ -65,3 +65,16 @@ export function toQuery(params: ParamLike[], values: Record<string, unknown>): s
 	}
 	return q.toString();
 }
+
+/** A post-login redirect target: same-origin paths only (no open redirects). */
+export function safeNext(next: string | null | undefined): string {
+	if (!next || !next.startsWith('/') || next.startsWith('//') || next.startsWith('/\\')) return '/';
+	if (next === '/login' || next.startsWith('/login?')) return '/';
+	return next;
+}
+
+/** The login URL that returns to `pathname + search` afterwards. */
+export function loginPath(pathname: string, search: string): string {
+	const next = pathname === '/login' ? safeNext(new URLSearchParams(search).get('next')) : safeNext(pathname + search);
+	return next === '/' ? '/login' : `/login?next=${encodeURIComponent(next)}`;
+}

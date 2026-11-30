@@ -1,5 +1,7 @@
 //! The `cue` binary: server, config validation and the hidden supervisor.
 
+mod admin;
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -12,6 +14,8 @@ cue — a web UI and API for your scripts
 USAGE:
     cue serve    [--config DIR] [--listen ADDR] [--debug]
     cue validate [--config DIR] [--json]
+    cue user  add|passwd|disable|enable|list ...   (see `cue user help`)
+    cue token create|list|revoke ...              (see `cue token help`)
     cue --version
 
 OPTIONS:
@@ -100,6 +104,8 @@ fn run() -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         "validate" => validate(parse_common(&mut parser)?),
+        "user" => admin::user(&mut parser).map(|()| ExitCode::SUCCESS),
+        "token" => admin::token(&mut parser).map(|()| ExitCode::SUCCESS),
         "supervise" => {
             let dir: PathBuf = parser.value().map_err(|e| e.to_string())?.into();
             cue_supervisor::run(&dir, cue_supervisor::Options { detach: true })?;
@@ -121,6 +127,9 @@ fn validate(c: Common) -> Result<ExitCode, String> {
         .iter()
         .map(|e| (e.file.display().to_string(), e.message.clone()))
         .collect();
+    if let Err(e) = cue_core::access::AccessConfig::load(&c.config) {
+        errors.push((c.config.join("access.toml").display().to_string(), e));
+    }
     if let Err(e) = &server {
         errors.push((
             c.config.join("server.toml").display().to_string(),

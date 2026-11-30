@@ -25,7 +25,14 @@ export type Param = {
 };
 
 export type ScriptSummary = { id: string; name: string; description?: string | null; tags: string[]; group?: string | null };
-export type ScriptDetail = ScriptSummary & { hash: string; timeout_ms: number | null; max_concurrent: number | null; params: Param[] };
+export type ScriptDetail = ScriptSummary & {
+	hash: string;
+	timeout_ms: number | null;
+	max_concurrent: number | null;
+	params: Param[];
+	/** What the caller may do with this script (e.g. "run", "view_runs:all"). */
+	permissions: string[];
+};
 
 export type Field = { visible: boolean; required: boolean; value?: unknown; options?: Opt[]; error?: string };
 export type Resolution = { fields: Record<string, Field>; errors: Record<string, string>; preview: string[] };
@@ -48,10 +55,35 @@ export type Run = {
 	signal: number | null;
 	truncated: boolean;
 	error: string | null;
+	/** Whether the caller may stop/kill this run. */
+	can_stop?: boolean;
 };
 
 export type Page<T> = { items: T[]; next_cursor: string | null };
 export type ConfigStatus = { scripts: number; errors: { file: string; message: string }[]; loaded_at: number };
+
+export type Me = {
+	user: string;
+	display_name: string | null;
+	kind: 'anonymous' | 'session' | 'token' | 'proxy';
+	admin: boolean;
+	groups: string[];
+	csrf: string;
+	auth_mode: AuthMode;
+};
+export type AuthMode = 'none' | 'local' | 'proxy';
+export type AuthInfo = { mode: AuthMode; password_login: boolean; user: Me | null };
+export type Token = {
+	id: string;
+	kind: 'personal' | 'service';
+	owner: string | null;
+	name: string;
+	created_at: number;
+	expires_at: number | null;
+	last_used_at: number | null;
+	revoked_at: number | null;
+};
+export type Session = { id: string; created_at: number; last_seen_at: number; expires_at: number; ip: string | null; user_agent: string | null; current: boolean };
 
 export class ApiError extends Error {
 	constructor(
@@ -64,20 +96,36 @@ export class ApiError extends Error {
 	}
 }
 
+let csrf = '-';
+let onUnauthorized: (() => void) | null = null;
+
+/** Set after login / session load; sent on every state-changing request. */
+export function setCsrf(token: string) {
+	csrf = token;
+}
+
+/** Called when the API says we're not logged in (except for /auth/*). */
+export function setUnauthorizedHandler(fn: () => void) {
+	onUnauthorized = fn;
+}
+
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
-	const res = await fetch(`/api/v1${path}`, {
-		...init,
-		headers: { Accept: 'application/json', ...(init?.body ? { 'Content-Type': 'application/json' } : {}) }
-	});
+	const method = (init?.method ?? 'GET').toUpperCase();
+	const headers: Record<string, string> = { Accept: 'application/json' };
+	if (init?.body) headers['Content-Type'] = 'application/json';
+	if (method !== 'GET' && method !== 'HEAD') headers['X-CSRF-Token'] = csrf;
+	const res = await fetch(`/api/v1${path}`, { ...init, headers, credentials: 'same-origin' });
 	const text = await res.text();
 	const body = text ? JSON.parse(text) : null;
 	if (!res.ok) {
+		if (res.status === 401 && !path.startsWith('/auth/')) onUnauthorized?.();
 		throw new ApiError(res.status, body?.title ?? res.statusText, body?.detail ?? '', body?.errors ?? {});
 	}
 	return body as T;
 }
 
 const post = <T>(path: string, body: unknown) => req<T>(path, { method: 'POST', body: JSON.stringify(body) });
+const del = (path: string) => req<null>(path, { method: 'DELETE' });
 
 export const api = {
 	scripts: () => req<{ items: ScriptSummary[] }>('/scripts'),
@@ -92,7 +140,17 @@ export const api = {
 	run: (id: string) => req<Run>(`/runs/${id}`),
 	stop: (id: string) => post<Run>(`/runs/${id}/stop`, {}),
 	kill: (id: string) => post<Run>(`/runs/${id}/kill`, {}),
-	configStatus: () => req<ConfigStatus>('/admin/config')
+	configStatus: () => req<ConfigStatus>('/admin/config'),
+	authInfo: () => req<AuthInfo>('/auth/info'),
+	me: () => req<Me>('/me'),
+	login: (username: string, password: string) => post<Me>('/auth/login', { username, password }),
+	logout: () => req<null>('/auth/logout', { method: 'POST' }),
+	tokens: () => req<{ items: Token[] }>('/me/tokens'),
+	createToken: (name: string, expires_days: number) =>
+		post<Token & { token: string }>('/me/tokens', { name, expires_days }),
+	revokeToken: (id: string) => del(`/me/tokens/${encodeURIComponent(id)}`),
+	sessions: () => req<{ items: Session[] }>('/me/sessions'),
+	revokeSession: (id: string) => del(`/me/sessions/${encodeURIComponent(id)}`)
 };
 
 /** Display argv as a copy-pasteable shell line. */

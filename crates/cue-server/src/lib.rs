@@ -2,9 +2,12 @@
 //! storage, config hot-reload and the embedded web UI.
 
 pub mod api;
+mod api_auth;
+pub mod auth;
 pub mod log;
 pub mod resolve;
 pub mod runner;
+pub mod secret;
 pub mod store;
 mod web;
 
@@ -15,8 +18,12 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::routing::get;
-use cue_core::config::{AuthMode, Loaded, ServerConfig, load_scripts, script_fingerprint};
+use cue_core::access::AccessConfig;
+use cue_core::config::{
+    AuthMode, ConfigError, Loaded, ServerConfig, load_scripts, script_fingerprint,
+};
 
+use crate::auth::Auth;
 use crate::resolve::Resolver;
 use crate::runner::Runner;
 use crate::store::Store;
@@ -28,6 +35,10 @@ pub struct AppState {
     pub store: Arc<Store>,
     pub runner: Arc<Runner>,
     pub resolver: Resolver,
+    pub auth: Auth,
+    /// Config files as of the last reload (taken before loading, so edits
+    /// during a load trigger another).
+    fingerprint: std::sync::Mutex<Vec<(PathBuf, Option<std::time::SystemTime>)>>,
 }
 
 impl AppState {
@@ -39,7 +50,19 @@ impl AppState {
     }
 
     pub fn reload(&self) {
-        let loaded = load_scripts(&self.config_dir);
+        *self.fingerprint.lock().unwrap_or_else(|p| p.into_inner()) =
+            script_fingerprint(&self.config_dir);
+        let mut loaded = load_scripts(&self.config_dir);
+        // A broken access.toml keeps the previous grants (fail closed: never
+        // fall back to "no rules" = admins only, but never widen either).
+        match AccessConfig::load(&self.config_dir) {
+            Ok(a) => self.auth.set_access(a),
+            Err(e) if self.auth.mode() != AuthMode::None => loaded.errors.push(ConfigError {
+                file: self.config_dir.join("access.toml"),
+                message: e,
+            }),
+            Err(_) => {}
+        }
         for e in &loaded.errors {
             warn!("config: {}: {}", e.file.display(), e.message);
         }
@@ -57,7 +80,13 @@ pub fn app(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/readyz", get(|| async { "ok" }))
-        .nest("/api/v1", api::router())
+        .nest(
+            "/api/v1",
+            api::router().layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                auth::middleware,
+            )),
+        )
         .fallback(web::serve)
         .with_state(state)
 }
@@ -84,6 +113,11 @@ pub fn build_state(opts: &ServeOptions, cfg: &ServerConfig) -> Result<Arc<AppSta
         .map_err(|e| format!("cannot create {}: {e}", runs_dir.display()))?;
     let store =
         Arc::new(Store::open(&data_dir.join("cue.db")).map_err(|e| format!("open database: {e}"))?);
+    let access = match AccessConfig::load(&opts.config_dir) {
+        Ok(a) => a,
+        Err(e) if cfg.auth.mode != AuthMode::None => return Err(e),
+        Err(_) => AccessConfig::default(),
+    };
     let runner = Arc::new(Runner::new(
         store.clone(),
         runs_dir,
@@ -97,6 +131,8 @@ pub fn build_state(opts: &ServeOptions, cfg: &ServerConfig) -> Result<Arc<AppSta
         store,
         runner,
         resolver: Resolver::new(),
+        auth: Auth::new(cfg.auth.clone(), cfg.public_url.as_deref(), access),
+        fingerprint: Default::default(),
     });
     state.reload();
     Ok(state)
@@ -114,13 +150,17 @@ pub fn spawn_background(state: Arc<AppState>) {
         }
     });
     tokio::spawn(async move {
-        let mut last = script_fingerprint(&state.config_dir);
+        let mut ticks: u64 = 0;
         loop {
             tokio::time::sleep(Duration::from_secs(2)).await;
+            ticks += 1;
             let now = script_fingerprint(&state.config_dir);
-            if now != last {
-                last = now;
+            let changed = *state.fingerprint.lock().unwrap_or_else(|p| p.into_inner()) != now;
+            if changed {
                 state.reload();
+            }
+            if ticks.is_multiple_of(300) {
+                let _ = state.store.delete_expired_sessions(cue_core::now_ms());
             }
         }
     });
@@ -144,7 +184,10 @@ pub async fn serve(opts: ServeOptions) -> Result<(), String> {
         "listening on http://{}",
         listener.local_addr().map_err(|e| e.to_string())?
     );
-    axum::serve(listener, app(state))
+    axum::serve(
+        listener,
+        app(state).into_make_service_with_connect_info::<SocketAddr>(),
+    )
         .with_graceful_shutdown(async {
             let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
             tokio::select! {
@@ -155,4 +198,13 @@ pub async fn serve(opts: ServeOptions) -> Result<(), String> {
         })
         .await
         .map_err(|e| e.to_string())
+}
+
+/// Open the database a server with this config dir would use (for the CLI).
+pub fn open_store(config_dir: &Path) -> Result<Store, String> {
+    let cfg = ServerConfig::load(config_dir)?;
+    let data_dir = resolve_dir(config_dir, &cfg.data_dir);
+    std::fs::create_dir_all(&data_dir)
+        .map_err(|e| format!("cannot create {}: {e}", data_dir.display()))?;
+    Store::open(&data_dir.join("cue.db")).map_err(|e| format!("open database: {e}"))
 }

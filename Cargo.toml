@@ -6,7 +6,7 @@ members = ["crates/*"]
 version = "0.0.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-rust-version = "1.88"
+rust-version = "1.89"
 repository = "https://github.com/TBD/cue"
 
 # Dependency policy: docs/DESIGN.md §20. Every entry here needs a reason.
@@ -32,9 +32,14 @@ axum = { version = "0.8", default-features = false, features = ["http1", "json",
 # rust-lang: the Stream trait for SSE bodies (zero dependencies).
 futures-core = { version = "0.3", default-features = false, features = ["std"] }
 # rusqlite: SQLite (bundled C amalgamation, built with cc).
-rusqlite = { version = "0.37", default-features = false, features = ["bundled"] }
+rusqlite = { version = "0.41", default-features = false, features = ["bundled"] }
 # blyxxyz: tiny, dependency-free argv parser (replaces clap).
 lexopt = "0.3"
+# RustCrypto: argon2id password hashing for local users (no rand/getrandom
+# features: salts come from our getrandom). Pulls blake2/digest.
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "password-hash"] }
+# RustCrypto: hashing session ids and API tokens (already in the tree via argon2).
+blake2 = { version = "0.11", default-features = false }
 thiserror = "2"
 
 [workspace.lints.rust]
