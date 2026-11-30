@@ -123,6 +123,7 @@ fn handle(conn: std::net::TcpStream, issuer: &str, st: &Mutex<IdpState>) -> std:
                 "authorization_endpoint": format!("{issuer}/authorize"),
                 "token_endpoint": format!("{issuer}/token"),
                 "userinfo_endpoint": format!("{issuer}/userinfo"),
+                "end_session_endpoint": format!("{issuer}/logout"),
             }),
         ),
         ("POST", "/token") => {

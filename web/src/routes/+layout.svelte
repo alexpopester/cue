@@ -39,9 +39,11 @@
 	});
 
 	async function logout() {
-		await api.logout().catch(() => {});
+		const res = await api.logout().catch(() => null);
 		setMe(null);
-		goto('/login', { replace: true });
+		// SSO: end the identity provider's session too; it sends us back to /login.
+		if (res?.logout_url) window.location.href = res.logout_url;
+		else goto('/login', { replace: true });
 	}
 
 	const active = (prefix: string) => (prefix === '/' ? page.url.pathname === '/' || page.url.pathname.startsWith('/scripts') : page.url.pathname.startsWith(prefix));

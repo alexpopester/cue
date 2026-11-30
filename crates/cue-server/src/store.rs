@@ -81,6 +81,10 @@ CREATE TABLE audit_events (
 );
 CREATE INDEX runs_user ON runs (user, id);
 "#,
+    r#"
+-- OIDC sessions keep the ID token as the id_token_hint for IdP logout.
+ALTER TABLE sessions ADD COLUMN id_token TEXT;
+"#,
 ];
 
 #[derive(Debug, Clone, Serialize)]

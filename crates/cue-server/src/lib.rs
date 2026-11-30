@@ -5,7 +5,7 @@ pub mod api;
 mod api_auth;
 pub mod auth;
 #[cfg(feature = "oidc")]
-mod httpc;
+pub mod httpc;
 pub mod log;
 #[cfg(feature = "oidc")]
 pub mod oidc;

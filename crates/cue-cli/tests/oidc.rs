@@ -253,3 +253,45 @@ fn unreachable_idp_does_not_stop_the_server() {
     let r = env.get("/api/v1/auth/oidc/login");
     assert_login_error(&r);
 }
+
+#[test]
+fn logout_also_ends_the_idp_session() {
+    let idp = FakeIdp::start();
+    let env = env(&idp);
+    let s = begin(&env, "%2F");
+    let claims = idp.claims("kate", &s.nonce, &["ops"]);
+    let id_token = common::idp::jwt(&claims);
+    idp.add_code("c5", claims);
+    let r = callback(&env, "c5", &s.state, Some(&s.state_cookie));
+    let session = cookie(&r, "cue_session").expect("session");
+    let me = env
+        .request("GET", "/api/v1/me", None, &[("Cookie", &session)])
+        .json();
+    let csrf = me["csrf"].as_str().unwrap().to_string();
+
+    let out = env.request(
+        "POST",
+        "/api/v1/auth/logout",
+        None,
+        &[("Cookie", &session), ("X-CSRF-Token", &csrf)],
+    );
+    assert_eq!(out.status, 200, "{}", out.body);
+    let url = out.json()["logout_url"].as_str().unwrap().to_string();
+    assert!(url.starts_with(&format!("{}/logout?", idp.issuer)), "{url}");
+    assert_eq!(param(&url, "client_id"), "cue");
+    assert_eq!(
+        param(&url, "post_logout_redirect_uri"),
+        "http%3A%2F%2Fcue.test%2Flogin"
+    );
+    assert_eq!(
+        param(&url, "id_token_hint"),
+        id_token,
+        "JWT characters need no escaping"
+    );
+    // The Cue session is gone either way.
+    assert_eq!(
+        env.request("GET", "/api/v1/me", None, &[("Cookie", &session)])
+            .status,
+        401
+    );
+}

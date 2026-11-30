@@ -147,7 +147,7 @@ async fn login(State(st): State<Arc<AppState>>, req: Request) -> ApiResult<Respo
         .record_login(user.id, &user.groups, now)
         .map_err(internal)?;
     let (cookie_secret, session) =
-        auth::new_session(&st, user.id, ip.clone(), ua).map_err(internal)?;
+        auth::new_session(&st, user.id, ip.clone(), ua, None).map_err(internal)?;
     let id = Identity {
         principal: st.auth.access().principal(&user.username, &user.groups),
         user: user.username.clone(),
@@ -170,17 +170,33 @@ async fn logout(
     State(st): State<Arc<AppState>>,
     id: Option<Extension<Identity>>,
 ) -> ApiResult<Response> {
+    #[allow(unused_mut)]
+    let mut idp_logout: Option<String> = None;
     if let Some(Extension(id)) = id
         && let Via::Session { id_hash, .. } = &id.via
     {
+        let _id_token = st
+            .store
+            .session(id_hash)
+            .map_err(internal)?
+            .and_then(|s| s.id_token);
         st.store.delete_session(id_hash).map_err(internal)?;
         audit(&st, &id, "logout", None, json!({}));
+        // Also end the IdP session, or "Log in" would sign straight back in.
+        #[cfg(feature = "oidc")]
+        if let (Some(o), Some(t)) = (&st.oidc, _id_token.as_deref()) {
+            idp_logout = o.logout_url(t).await;
+        }
     }
-    Ok((
-        StatusCode::NO_CONTENT,
-        [(header::SET_COOKIE, st.auth.clear_cookie())],
-    )
-        .into_response())
+    let cookie = [(header::SET_COOKIE, st.auth.clear_cookie())];
+    Ok(match idp_logout {
+        Some(url) => (
+            cookie,
+            json_resp(StatusCode::OK, json!({ "logout_url": url })),
+        )
+            .into_response(),
+        None => (StatusCode::NO_CONTENT, cookie).into_response(),
+    })
 }
 
 /// Tokens belong to people who logged in interactively: not to anonymous
@@ -495,7 +511,7 @@ mod oidc_flow {
             failed("no code");
             return fail(&st, "The identity provider sent no authorization code.");
         };
-        let (who, next) = match o.finish(&state, &code).await {
+        let (who, next, id_token) = match o.finish(&state, &code).await {
             Ok(v) => v,
             Err(e) => {
                 crate::warn!("oidc: login failed: {e}");
@@ -523,13 +539,14 @@ mod oidc_flow {
                 .store
                 .set_display_name(user.id, who.display_name.as_deref());
         }
-        let (secret_value, session) = match auth::new_session(&st, user.id, ip.clone(), ua) {
-            Ok(v) => v,
-            Err(e) => {
-                crate::warn!("oidc: creating session: {e}");
-                return fail(&st, "Login failed: internal error");
-            }
-        };
+        let (secret_value, session) =
+            match auth::new_session(&st, user.id, ip.clone(), ua, Some(id_token)) {
+                Ok(v) => v,
+                Err(e) => {
+                    crate::warn!("oidc: creating session: {e}");
+                    return fail(&st, "Login failed: internal error");
+                }
+            };
         let id = Identity {
             principal: st.auth.access().principal(&user.username, &who.groups),
             user: user.username.clone(),
