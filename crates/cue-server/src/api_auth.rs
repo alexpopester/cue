@@ -31,6 +31,11 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/me/tokens/{id}", delete(revoke_my_token))
         .route("/me/sessions", get(my_sessions))
         .route("/me/sessions/{id}", delete(revoke_my_session))
+        .route(
+            "/me/subscriptions",
+            get(my_subscriptions).post(create_subscription),
+        )
+        .route("/me/subscriptions/{id}", delete(delete_subscription))
         .route("/admin/users", get(admin_users))
         .route("/admin/tokens", get(admin_tokens))
         .route("/admin/tokens/{id}", delete(admin_revoke_token))
@@ -566,4 +571,125 @@ mod oidc_flow {
             ],
         )
     }
+}
+
+// ---------------------------------------------------------------------------
+// Personal notification subscriptions (DESIGN §11.2)
+// ---------------------------------------------------------------------------
+
+fn subscriber(id: &Identity) -> ApiResult<i64> {
+    id.user_id
+        .ok_or_else(|| forbidden("subscriptions need a user account"))
+}
+
+async fn my_subscriptions(
+    State(st): State<Arc<AppState>>,
+    Extension(id): Extension<Identity>,
+) -> ApiResult<Response> {
+    let uid = subscriber(&id)?;
+    ok(json!({
+        "items": st.store.subscriptions_for_user(uid).map_err(internal)?,
+        "url_prefixes": st.subscriptions.url_prefixes,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewSubscription {
+    script: String,
+    events: Vec<String>,
+    kind: String,
+    url: String,
+}
+
+async fn create_subscription(
+    State(st): State<Arc<AppState>>,
+    Extension(id): Extension<Identity>,
+    body: axum::body::Bytes,
+) -> ApiResult<Response> {
+    use cue_core::access::Perm;
+    let uid = subscriber(&id)?;
+    let req: NewSubscription = parse_body(&body)?;
+    let invalid = |d: &str| {
+        ApiError::from(problem(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Invalid subscription",
+            d,
+        ))
+    };
+    let loaded = st.loaded();
+    let script = loaded
+        .scripts
+        .get(&req.script)
+        .ok_or_else(|| not_found("script"))?;
+    let perms = st.auth.perms(&id, script);
+    if !perms.has(Perm::View) {
+        return Err(not_found("script"));
+    }
+    if !perms.has(Perm::ViewRunsOwn) {
+        return Err(forbidden("you can't see this script's runs"));
+    }
+    if req.events.is_empty() {
+        return Err(invalid("pick at least one event"));
+    }
+    if let Some(bad) = req
+        .events
+        .iter()
+        .find(|e| !cue_core::config::NOTIFY_EVENTS.contains(&e.as_str()))
+    {
+        return Err(invalid(&format!("unknown event {bad:?}")));
+    }
+    if req.kind != "ntfy" && req.kind != "webhook" {
+        return Err(invalid("kind must be \"ntfy\" or \"webhook\""));
+    }
+    if !st.subscriptions.allows(&req.url) {
+        return Err(invalid(&if st.subscriptions.url_prefixes.is_empty() {
+            "personal subscriptions are disabled on this server".to_string()
+        } else {
+            format!(
+                "the URL must start with one of the allowed prefixes: {}",
+                st.subscriptions.url_prefixes.join(", ")
+            )
+        }));
+    }
+    let sid = st
+        .store
+        .create_subscription(uid, &req.script, &req.events, &req.kind, &req.url)
+        .map_err(internal)?;
+    audit(
+        &st,
+        &id,
+        "subscription.create",
+        Some(&sid.to_string()),
+        json!({"script": req.script}),
+    );
+    let row = st
+        .store
+        .subscriptions_for_user(uid)
+        .map_err(internal)?
+        .into_iter()
+        .find(|s| s.id == sid);
+    Ok(json_resp(
+        StatusCode::CREATED,
+        serde_json::to_value(row).map_err(internal)?,
+    ))
+}
+
+async fn delete_subscription(
+    State(st): State<Arc<AppState>>,
+    Extension(id): Extension<Identity>,
+    Path(sid): Path<i64>,
+) -> ApiResult<Response> {
+    let uid = subscriber(&id)?;
+    if !st.store.delete_subscription(sid, uid).map_err(internal)? {
+        return Err(not_found("subscription"));
+    }
+    audit(
+        &st,
+        &id,
+        "subscription.delete",
+        Some(&sid.to_string()),
+        json!({}),
+    );
+    Ok(StatusCode::NO_CONTENT.into_response())
 }

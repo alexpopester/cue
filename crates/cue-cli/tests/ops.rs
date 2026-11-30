@@ -631,3 +631,106 @@ type = "text"
     assert!(log.contains("outside allowed_collect_roots"), "{log}");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+// --- personal subscriptions ----------------------------------------------------
+
+#[test]
+fn personal_subscriptions_respect_run_visibility() {
+    use common::receiver::Receiver;
+    let rx = Receiver::start(vec![]);
+    let access = r#"
+[[grant]]
+users = ["alice"]
+tags = ["demo"]
+permissions = ["view", "run", "view_runs:own"]
+[[grant]]
+users = ["bob"]
+tags = ["demo"]
+permissions = ["view", "run", "view_runs:all"]
+"#;
+    let server = format!(
+        "[auth]\nmode = \"local\"\n[subscriptions]\nurl_prefixes = [\"{}/\"]\n",
+        rx.url
+    );
+    let env = Env::with(
+        &[("greet", GREET), ("other", OTHER_SCRIPT)],
+        &server,
+        access,
+    );
+    env.add_user("alice", "pw-alice-1234");
+    env.add_user("bob", "pw-bob-1234");
+    let alice = env.login("alice", "pw-alice-1234");
+    let bob = env.login("bob", "pw-bob-1234");
+    let sub = |s, body: serde_json::Value| {
+        env.as_session(s, "POST", "/api/v1/me/subscriptions", Some(body))
+    };
+
+    // Validation.
+    let r = sub(
+        &alice,
+        json!({"script": "greet", "events": ["succeeded"], "kind": "ntfy", "url": "http://169.254.169.254/x"}),
+    );
+    assert_eq!(r.status, 422, "{}", r.body);
+    assert!(r.body.contains("allowed"), "{}", r.body);
+    assert_eq!(sub(&alice, json!({"script": "greet", "events": ["exploded"], "kind": "ntfy", "url": format!("{}/a", rx.url)})).status, 422);
+    assert_eq!(sub(&alice, json!({"script": "other", "events": ["succeeded"], "kind": "ntfy", "url": format!("{}/a", rx.url)})).status, 404, "can't see it");
+
+    let a = sub(
+        &alice,
+        json!({"script": "greet", "events": ["succeeded"], "kind": "ntfy", "url": format!("{}/alice", rx.url)}),
+    );
+    assert_eq!(a.status, 201, "{}", a.body);
+    let a_id = a.json()["id"].as_i64().unwrap();
+    let b = sub(
+        &bob,
+        json!({"script": "greet", "events": ["succeeded"], "kind": "webhook", "url": format!("{}/bob", rx.url)}),
+    );
+    assert_eq!(b.status, 201, "{}", b.body);
+    let mine = env
+        .as_session(&alice, "GET", "/api/v1/me/subscriptions", None)
+        .json();
+    assert_eq!(mine["items"].as_array().unwrap().len(), 1);
+
+    let run_as = |s, who: &str| {
+        let r = env.as_session(
+            s,
+            "POST",
+            "/api/v1/runs",
+            Some(json!({"script": "greet", "params": {"who": who}})),
+        );
+        assert_eq!(r.status, 201, "{}", r.body);
+    };
+    // bob's run: bob (view_runs:all) hears about it, alice (own only) doesn't.
+    run_as(&bob, "b");
+    wait_for("bob's notification", 10, || {
+        rx.taken().iter().any(|c| c.path == "/bob").then_some(())
+    });
+    // alice's run: both hear about it.
+    run_as(&alice, "a");
+    wait_for("alice's notification", 10, || {
+        rx.taken().iter().any(|c| c.path == "/alice").then_some(())
+    });
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let paths: Vec<String> = rx.taken().into_iter().map(|c| c.path).collect();
+    assert_eq!(
+        paths.iter().filter(|p| *p == "/alice").count(),
+        1,
+        "{paths:?}"
+    );
+    assert_eq!(
+        paths.iter().filter(|p| *p == "/bob").count(),
+        2,
+        "{paths:?}"
+    );
+
+    // Deleting stops it; others can't delete yours.
+    let path = format!("/api/v1/me/subscriptions/{a_id}");
+    assert_eq!(env.as_session(&bob, "DELETE", &path, None).status, 404);
+    assert_eq!(env.as_session(&alice, "DELETE", &path, None).status, 204);
+    run_as(&alice, "again");
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let alice_count = rx.taken().iter().filter(|c| c.path == "/alice").count();
+    assert_eq!(alice_count, 1);
+}
+
+const OTHER_SCRIPT: &str = "name = \"Other\"\ntags = [\"internal\"]\ncommand = [\"true\"]\n";

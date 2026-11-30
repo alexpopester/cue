@@ -118,11 +118,28 @@ CREATE TABLE schedule_state (
     last_error    TEXT
 );
 "#,
+    r#"
+-- Personal notification subscriptions (DESIGN §11.2).
+CREATE TABLE subscriptions (
+    id         INTEGER PRIMARY KEY,
+    user_id    INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    script_id  TEXT NOT NULL,
+    events     TEXT NOT NULL,
+    kind       TEXT NOT NULL,
+    url        TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX subscriptions_script ON subscriptions (script_id);
+"#,
 ];
 
 #[path = "store_schedules.rs"]
 mod schedules;
 pub use schedules::*;
+
+#[path = "store_subscriptions.rs"]
+mod subscriptions;
+pub use subscriptions::*;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RunRow {

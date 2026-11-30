@@ -993,6 +993,8 @@ pub struct ServerConfig {
     pub channels: BTreeMap<String, ChannelConfig>,
     /// Server-wide notification rules.
     pub notify: Vec<NotifyRule>,
+    /// Personal subscriptions (where users may send their notifications).
+    pub subscriptions: SubscriptionsConfig,
 }
 
 impl Default for ServerConfig {
@@ -1008,6 +1010,7 @@ impl Default for ServerConfig {
             metrics: MetricsConfig::default(),
             channels: BTreeMap::new(),
             notify: Vec::new(),
+            subscriptions: SubscriptionsConfig::default(),
         }
     }
 }
@@ -1243,6 +1246,34 @@ impl Default for RunnerConfig {
     }
 }
 
+/// Where users may point personal notification subscriptions. Users
+/// choose the URL, so this list is what stops them making the server call
+/// internal addresses. Prefixes must end with `/`; an empty list disables
+/// subscriptions.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SubscriptionsConfig {
+    pub url_prefixes: Vec<String>,
+}
+
+impl Default for SubscriptionsConfig {
+    fn default() -> Self {
+        Self {
+            url_prefixes: vec!["https://ntfy.sh/".into()],
+        }
+    }
+}
+
+impl SubscriptionsConfig {
+    pub fn allows(&self, url: &str) -> bool {
+        !url.contains(char::is_whitespace)
+            && self
+                .url_prefixes
+                .iter()
+                .any(|p| url.starts_with(p.as_str()))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChannelKind {
@@ -1348,6 +1379,16 @@ impl ServerConfig {
                             )
                         })?;
                         ch.secret = Some(s.trim().to_string()).filter(|s| !s.is_empty());
+                    }
+                }
+                for p in &cfg.subscriptions.url_prefixes {
+                    let scheme_ok = p.starts_with("https://") || p.starts_with("http://");
+                    let host_part = p.split_once("://").map(|(_, r)| r).unwrap_or("");
+                    if !scheme_ok || !p.ends_with('/') || !host_part.contains('/') {
+                        return Err(format!(
+                            "{}: subscriptions.url_prefixes: {p:?} must be an http(s) URL and end with / (e.g. \"https://ntfy.sh/\")",
+                            path.display()
+                        ));
                     }
                 }
                 for (i, r) in cfg.notify.iter().enumerate() {

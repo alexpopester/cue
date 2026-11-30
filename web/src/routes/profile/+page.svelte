@@ -2,6 +2,7 @@
 	import { api, ApiError, type Session, type Token } from '$lib/api';
 	import { relativeTime } from '$lib/format';
 	import { session } from '$lib/session.svelte';
+	import Subscriptions from '$lib/Subscriptions.svelte';
 
 	let tokens = $state<Token[]>([]);
 	let sessions = $state<Session[]>([]);
@@ -121,6 +122,8 @@
 			{/if}
 		</section>
 	{/if}
+
+	{#if canTokens}<Subscriptions />{/if}
 
 	{#if sessions.length}
 		<section class="card">

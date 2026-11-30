@@ -45,6 +45,7 @@ pub struct AppState {
     pub metrics: metrics::Metrics,
     pub links: artifacts::LinkSigner,
     pub notifier: Arc<notify::Notifier>,
+    pub subscriptions: cue_core::config::SubscriptionsConfig,
     pub metrics_cfg: cue_core::config::MetricsConfig,
     scripts: RwLock<Arc<Loaded>>,
     pub loaded_at: RwLock<i64>,
@@ -65,6 +66,46 @@ impl AppState {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
+    }
+
+    /// Personal subscriptions to notify about `row`'s `event`: only users who
+    /// could see the run (`view_runs:all`, or `:own` and it's theirs), and
+    /// only URLs still on the admin's allowed list.
+    pub fn personal_targets(
+        &self,
+        row: &store::RunRow,
+        event: &str,
+    ) -> Vec<(String, cue_core::config::ChannelConfig)> {
+        use cue_core::access::Perm;
+        let loaded = self.loaded();
+        let Some(script) = loaded.scripts.get(&row.script_id) else {
+            return Vec::new();
+        };
+        let access = self.auth.access();
+        self.store
+            .subscriptions_for_script(&row.script_id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| s.events.iter().any(|e| e == event))
+            .filter(|s| !s.user_disabled && self.subscriptions.allows(&s.url))
+            .filter(|s| {
+                if self.auth.mode() == AuthMode::None {
+                    return true;
+                }
+                let p = access.principal(&s.user, &s.user_groups);
+                let perms = access.script_perms(&p, script.id.as_str(), &script.tags);
+                perms.has(Perm::ViewRunsAll) || (perms.has(Perm::ViewRunsOwn) && row.user == s.user)
+            })
+            .map(|s| {
+                let ch = cue_core::config::ChannelConfig {
+                    kind: s.channel_kind(),
+                    url: s.url.clone(),
+                    secret_file: None,
+                    secret: None,
+                };
+                (format!("{}#{}", s.user, s.id), ch)
+            })
+            .collect()
     }
 
     /// One retention pass with the current config (DESIGN §11.4).
@@ -195,6 +236,7 @@ pub fn build_state(opts: &ServeOptions, cfg: &ServerConfig) -> Result<Arc<AppSta
         retention: cfg.retention.clone(),
         metrics: metrics::Metrics::default(),
         links: artifacts::LinkSigner::new(),
+        subscriptions: cfg.subscriptions.clone(),
         notifier: Arc::new(notify::Notifier::new(
             cfg.channels.clone(),
             cfg.notify.clone(),
@@ -246,7 +288,9 @@ pub fn spawn_background(state: Arc<AppState>) {
                     } else {
                         None
                     };
-                    st.notifier.dispatch(&row, &rules, &tags, result);
+                    st.notifier.dispatch(&row, &rules, &tags, result, &|event| {
+                        st.personal_targets(&row, event)
+                    });
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                     warn!("notify: dropped {n} run event(s) under load");

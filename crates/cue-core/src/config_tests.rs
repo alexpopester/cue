@@ -607,3 +607,29 @@ fn collect_patterns() {
     assert_error(&with("/srv/{nope}.pdf"), "unknown parameter");
     assert_error(&with("/srv/{tok}.pdf"), "secret");
 }
+
+#[test]
+fn subscription_url_prefixes() {
+    let d = TempDir::new();
+    let cfg = ServerConfig::load(&d.0).unwrap();
+    assert_eq!(cfg.subscriptions.url_prefixes, vec!["https://ntfy.sh/"]);
+    assert!(cfg.subscriptions.allows("https://ntfy.sh/my-topic"));
+    assert!(!cfg.subscriptions.allows("http://169.254.169.254/latest"));
+    assert!(!cfg.subscriptions.allows("https://ntfy.sh.evil.example/x"));
+    fs::write(
+        d.0.join("server.toml"),
+        "[subscriptions]\nurl_prefixes = []\n",
+    )
+    .unwrap();
+    let cfg = ServerConfig::load(&d.0).unwrap();
+    assert!(
+        !cfg.subscriptions.allows("https://ntfy.sh/x"),
+        "empty list disables"
+    );
+    fs::write(
+        d.0.join("server.toml"),
+        "[subscriptions]\nurl_prefixes = [\"https://ntfy.sh\"]\n",
+    )
+    .unwrap();
+    assert!(ServerConfig::load(&d.0).unwrap_err().contains("end with /"));
+}

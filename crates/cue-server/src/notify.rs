@@ -262,6 +262,7 @@ impl Notifier {
         script_rules: &[ScriptNotify],
         tags: &[String],
         result: Option<J>,
+        personal: &dyn Fn(&str) -> Vec<(String, ChannelConfig)>,
     ) {
         let Some(event) = event_for(row) else { return };
         {
@@ -273,19 +274,23 @@ impl Notifier {
                 return;
             }
         }
-        let names = targets(&self.rules, script_rules, &row.script_id, tags, &event);
-        if names.is_empty() {
+        let mut sends: Vec<(String, ChannelConfig)> = Vec::new();
+        for name in targets(&self.rules, script_rules, &row.script_id, tags, &event) {
+            match self.channels.get(&name) {
+                Some(ch) => sends.push((name, ch.clone())),
+                None => crate::warn!(
+                    "notify: script {} refers to unknown channel {name:?}",
+                    row.script_id
+                ),
+            }
+        }
+        // Personal subscriptions (already filtered for visibility by the caller).
+        sends.extend(personal(&event));
+        if sends.is_empty() {
             return;
         }
         let payload = self.payload(&event, row, result);
-        for name in names {
-            let Some(ch) = self.channels.get(&name).cloned() else {
-                crate::warn!(
-                    "notify: script {} refers to unknown channel {name:?}",
-                    row.script_id
-                );
-                continue;
-            };
+        for (name, ch) in sends {
             let me = self.clone();
             let (payload, event, run_id) = (payload.clone(), event.clone(), row.id.to_string());
             tokio::spawn(async move {
