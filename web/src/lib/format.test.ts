@@ -41,3 +41,23 @@ test('toQuery round-trips non-secret values', () => {
 	const q = toQuery(params, { env: 'prod', svc: ['a', 'b'], token: 'nope' });
 	assert.equal(q, 'env=prod&svc=a&svc=b');
 });
+
+test('safeNext only allows same-origin paths', async () => {
+	const { safeNext } = await import('./format.ts');
+	assert.equal(safeNext('/runs?state=failed'), '/runs?state=failed');
+	assert.equal(safeNext('/scripts/deploy'), '/scripts/deploy');
+	assert.equal(safeNext(null), '/');
+	assert.equal(safeNext(''), '/');
+	assert.equal(safeNext('https://evil.example'), '/');
+	assert.equal(safeNext('//evil.example/x'), '/');
+	assert.equal(safeNext('/\\evil.example'), '/');
+	assert.equal(safeNext('javascript:alert(1)'), '/');
+	assert.equal(safeNext('/login?next=/x'), '/', 'never loop back to login');
+});
+
+test('loginPath carries the current location', async () => {
+	const { loginPath } = await import('./format.ts');
+	assert.equal(loginPath('/runs', '?state=failed'), '/login?next=%2Fruns%3Fstate%3Dfailed');
+	assert.equal(loginPath('/', ''), '/login');
+	assert.equal(loginPath('/login', '?next=/x'), '/login?next=%2Fx');
+});

@@ -328,6 +328,7 @@ fn toml_files(dir: &Path, out: &mut Vec<PathBuf>) {
 pub fn script_fingerprint(config_dir: &Path) -> Vec<(PathBuf, Option<std::time::SystemTime>)> {
     let mut files = Vec::new();
     toml_files(&config_dir.join("scripts"), &mut files);
+    files.push(config_dir.join("access.toml"));
     files
         .into_iter()
         .map(|f| {
@@ -805,10 +806,61 @@ impl Default for ServerConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct AuthConfig {
     pub mode: AuthMode,
+    /// Sessions end after this long without a request.
+    #[serde(deserialize_with = "de_duration")]
+    pub session_idle: Duration,
+    /// Sessions end this long after login regardless of activity.
+    #[serde(deserialize_with = "de_duration")]
+    pub session_max: Duration,
+    pub token_default_days: u32,
+    pub token_max_days: u32,
+    /// proxy/oidc: personal tokens stop working when their owner has not
+    /// logged in interactively for this many days (DESIGN §10.3).
+    pub token_inactivity_days: u32,
+    pub proxy: ProxyAuthConfig,
+}
+
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self {
+            mode: AuthMode::None,
+            session_idle: Duration::from_secs(7 * 86400),
+            session_max: Duration::from_secs(30 * 86400),
+            token_default_days: 90,
+            token_max_days: 365,
+            token_inactivity_days: 30,
+            proxy: ProxyAuthConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ProxyAuthConfig {
+    /// Identity headers are only trusted from these peers.
+    pub trusted_proxies: Vec<crate::access::Cidr>,
+    pub user_header: String,
+    /// Comma-separated group names.
+    pub groups_header: String,
+}
+
+impl Default for ProxyAuthConfig {
+    fn default() -> Self {
+        Self {
+            trusted_proxies: Vec::new(),
+            user_header: "X-Forwarded-User".into(),
+            groups_header: "X-Forwarded-Groups".into(),
+        }
+    }
+}
+
+fn de_duration<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
+    let s = String::deserialize(d)?;
+    units::parse_duration(&s).map_err(serde::de::Error::custom)
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -817,6 +869,20 @@ pub enum AuthMode {
     /// Everyone is an anonymous admin; loopback binds only.
     #[default]
     None,
+    /// Users with passwords in the database (`cue user add`).
+    Local,
+    /// Trust identity headers from a reverse proxy (oauth2-proxy, Authelia).
+    Proxy,
+}
+
+impl AuthMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AuthMode::None => "none",
+            AuthMode::Local => "local",
+            AuthMode::Proxy => "proxy",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -852,7 +918,18 @@ impl ServerConfig {
     pub fn load(config_dir: &Path) -> Result<Self, String> {
         let path = config_dir.join("server.toml");
         match std::fs::read_to_string(&path) {
-            Ok(text) => toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display())),
+            Ok(text) => {
+                let cfg: Self =
+                    toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+                if cfg.auth.mode == AuthMode::Proxy && cfg.auth.proxy.trusted_proxies.is_empty() {
+                    return Err(format!(
+                        "{}: auth.mode = \"proxy\" requires auth.proxy.trusted_proxies \
+                         (otherwise anyone could send identity headers)",
+                        path.display()
+                    ));
+                }
+                Ok(cfg)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(format!("{}: {e}", path.display())),
         }

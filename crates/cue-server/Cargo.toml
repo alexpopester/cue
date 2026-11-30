@@ -9,7 +9,10 @@ publish = false
 
 [dependencies]
 cue-core.workspace = true
+argon2.workspace = true
 axum.workspace = true
+blake2.workspace = true
+getrandom.workspace = true
 futures-core.workspace = true
 rusqlite.workspace = true
 rustix.workspace = true

@@ -118,10 +118,10 @@
 			<h1 class="row"><span>Run</span> <code class="rid">{run.id}</code> <StateBadge state={run.state} /></h1>
 		</div>
 		<span class="spacer"></span>
-		{#if isActive(run.state)}
+		{#if isActive(run.state) && run.can_stop !== false}
 			<button onclick={() => act('stop')}>{run.state === 'queued' ? 'Cancel' : 'Stop'}</button>
 			{#if run.state !== 'queued'}<button class="danger" onclick={() => act('kill')}>Kill</button>{/if}
-		{:else}
+		{:else if !isActive(run.state)}
 			<a class="btn primary" href={rerunHref}>Run again</a>
 		{/if}
 	</div>

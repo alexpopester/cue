@@ -1,80 +1,832 @@
 {
   "openapi": "3.1.0",
-  "info": { "title": "Cue API", "version": "1", "description": "Run scripts with typed parameters. See docs/DESIGN.md §12." },
-  "servers": [{ "url": "/api/v1" }],
+  "info": {
+    "title": "Cue API",
+    "version": "1",
+    "description": "Run scripts with typed parameters. See docs/DESIGN.md §12."
+  },
+  "servers": [
+    {
+      "url": "/api/v1"
+    }
+  ],
   "paths": {
-    "/": { "get": { "summary": "Server info", "responses": { "200": { "description": "name, version, runner_protocol" } } } },
-    "/openapi.json": { "get": { "summary": "This document", "responses": { "200": { "description": "OpenAPI 3.1" } } } },
-    "/scripts": { "get": { "summary": "List scripts", "responses": { "200": { "description": "{ items: ScriptSummary[] }" } } } },
+    "/": {
+      "get": {
+        "summary": "Server info",
+        "responses": {
+          "200": {
+            "description": "name, version, runner_protocol"
+          }
+        },
+        "security": []
+      }
+    },
+    "/openapi.json": {
+      "get": {
+        "summary": "This document",
+        "responses": {
+          "200": {
+            "description": "OpenAPI 3.1"
+          }
+        },
+        "security": []
+      }
+    },
+    "/scripts": {
+      "get": {
+        "summary": "List scripts",
+        "responses": {
+          "200": {
+            "description": "{ items: ScriptSummary[] }"
+          }
+        }
+      }
+    },
     "/scripts/{id}": {
-      "get": { "summary": "Script detail with parameters", "parameters": [{ "$ref": "#/components/parameters/scriptId" }],
-        "responses": { "200": { "description": "ScriptDetail" }, "404": { "$ref": "#/components/responses/Problem" } } }
+      "get": {
+        "summary": "Script detail with parameters",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/scriptId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "ScriptDetail"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
     },
     "/scripts/{id}/resolve": {
-      "post": { "summary": "Resolve form state: options, visibility, defaults, errors, command preview",
-        "parameters": [{ "$ref": "#/components/parameters/scriptId" }],
-        "requestBody": { "content": { "application/json": { "schema": { "type": "object", "properties": { "values": { "type": "object" } } } } } },
-        "responses": { "200": { "description": "{ fields, errors, preview }" }, "404": { "$ref": "#/components/responses/Problem" } } }
+      "post": {
+        "summary": "Resolve form state: options, visibility, defaults, errors, command preview",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/scriptId"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "values": {
+                    "type": "object"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "{ fields, errors, preview }"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
     },
     "/runs": {
-      "get": { "summary": "Run history, newest first",
+      "get": {
+        "summary": "Run history, newest first",
         "parameters": [
-          { "name": "script", "in": "query", "schema": { "type": "string" } },
-          { "name": "state", "in": "query", "schema": { "$ref": "#/components/schemas/RunState" } },
-          { "name": "q", "in": "query", "schema": { "type": "string" }, "description": "substring of script name or user" },
-          { "name": "cursor", "in": "query", "schema": { "type": "string" } },
-          { "name": "limit", "in": "query", "schema": { "type": "integer", "maximum": 200 } }
+          {
+            "name": "script",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "schema": {
+              "$ref": "#/components/schemas/RunState"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "substring of script name or user"
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "maximum": 200
+            }
+          }
         ],
-        "responses": { "200": { "description": "{ items: Run[], next_cursor }" } } },
-      "post": { "summary": "Start a run",
-        "requestBody": { "required": true, "content": { "application/json": { "schema": {
-          "type": "object", "required": ["script"], "additionalProperties": false,
-          "properties": { "script": { "type": "string" }, "params": { "type": "object" } } } } } },
         "responses": {
-          "201": { "description": "Run", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Run" } } } },
-          "404": { "$ref": "#/components/responses/Problem" },
-          "409": { "$ref": "#/components/responses/Problem" },
-          "422": { "$ref": "#/components/responses/Problem" } } }
+          "200": {
+            "description": "{ items: Run[], next_cursor }"
+          }
+        }
+      },
+      "post": {
+        "summary": "Start a run",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "script"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "script": {
+                    "type": "string"
+                  },
+                  "params": {
+                    "type": "object"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Run",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Run"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
     },
     "/runs/{id}": {
-      "get": { "summary": "Run detail", "parameters": [{ "$ref": "#/components/parameters/runId" }],
-        "responses": { "200": { "description": "Run", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Run" } } } }, "404": { "$ref": "#/components/responses/Problem" } } }
+      "get": {
+        "summary": "Run detail",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/runId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Run",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Run"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
     },
     "/runs/{id}/stop": {
-      "post": { "summary": "Graceful stop (SIGTERM, then SIGKILL after stop_grace); cancels queued runs", "parameters": [{ "$ref": "#/components/parameters/runId" }],
-        "responses": { "202": { "description": "Run" }, "404": { "$ref": "#/components/responses/Problem" }, "409": { "$ref": "#/components/responses/Problem" } } }
+      "post": {
+        "summary": "Graceful stop (SIGTERM, then SIGKILL after stop_grace); cancels queued runs",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/runId"
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Run"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
     },
     "/runs/{id}/kill": {
-      "post": { "summary": "Immediate SIGKILL", "parameters": [{ "$ref": "#/components/parameters/runId" }],
-        "responses": { "202": { "description": "Run" }, "404": { "$ref": "#/components/responses/Problem" }, "409": { "$ref": "#/components/responses/Problem" } } }
+      "post": {
+        "summary": "Immediate SIGKILL",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/runId"
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Run"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
     },
     "/runs/{id}/output": {
-      "get": { "summary": "Output. text/plain: full log. text/event-stream: `output` events {s,t,ts} with id = byte offset (resume with Last-Event-ID or ?from=), then one `end` event with the Run.",
-        "parameters": [{ "$ref": "#/components/parameters/runId" }, { "name": "from", "in": "query", "schema": { "type": "integer" } }],
-        "responses": { "200": { "description": "text/plain or text/event-stream" }, "404": { "$ref": "#/components/responses/Problem" } } }
+      "get": {
+        "summary": "Output. text/plain: full log. text/event-stream: `output` events {s,t,ts} with id = byte offset (resume with Last-Event-ID or ?from=), then one `end` event with the Run.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/runId"
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "text/plain or text/event-stream"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
     },
-    "/events": { "get": { "summary": "SSE stream of `run` events (Run JSON) whenever a run changes state", "responses": { "200": { "description": "text/event-stream" } } } },
-    "/admin/config": { "get": { "summary": "Config load status and validation errors", "responses": { "200": { "description": "{ scripts, errors[], loaded_at }" } } } }
+    "/events": {
+      "get": {
+        "summary": "SSE stream of `run` events (Run JSON) whenever a run changes state",
+        "responses": {
+          "200": {
+            "description": "text/event-stream"
+          }
+        }
+      }
+    },
+    "/admin/config": {
+      "get": {
+        "summary": "Config load status and validation errors",
+        "responses": {
+          "200": {
+            "description": "{ scripts, errors[], loaded_at }"
+          }
+        }
+      }
+    },
+    "/auth/info": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Auth mode and the current user (public)",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Auth info",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/auth/login": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Log in with a password (local mode); sets the session cookie",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "username": {
+                    "type": "string"
+                  },
+                  "password": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "username",
+                  "password"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The logged-in user, including the CSRF token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "429": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/auth/logout": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "End the current session",
+        "responses": {
+          "204": {
+            "description": "Logged out"
+          }
+        }
+      }
+    },
+    "/me": {
+      "get": {
+        "tags": [
+          "me"
+        ],
+        "summary": "The caller: user, groups, admin flag, CSRF token",
+        "responses": {
+          "200": {
+            "description": "Identity",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/me/tokens": {
+      "get": {
+        "tags": [
+          "me"
+        ],
+        "summary": "List your API tokens (secrets are never returned)",
+        "responses": {
+          "200": {
+            "description": "Tokens",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "me"
+        ],
+        "summary": "Create a personal API token; the secret is returned once",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "expires_days": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "name"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Token, with `token` set",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/me/tokens/{id}": {
+      "delete": {
+        "tags": [
+          "me"
+        ],
+        "summary": "Revoke one of your tokens",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Revoked"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/me/sessions": {
+      "get": {
+        "tags": [
+          "me"
+        ],
+        "summary": "List your sessions",
+        "responses": {
+          "200": {
+            "description": "Sessions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/me/sessions/{id}": {
+      "delete": {
+        "tags": [
+          "me"
+        ],
+        "summary": "End one of your sessions",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Ended"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/admin/users": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "List users (admin)",
+        "responses": {
+          "200": {
+            "description": "Users",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/admin/tokens": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "List all API tokens (admin)",
+        "responses": {
+          "200": {
+            "description": "Tokens",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/admin/tokens/{id}": {
+      "delete": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Revoke any token (admin)",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Revoked"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/admin/audit": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Audit log, newest first (admin)",
+        "parameters": [
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Page of audit events",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    }
   },
   "components": {
     "parameters": {
-      "scriptId": { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
-      "runId": { "name": "id", "in": "path", "required": true, "schema": { "type": "string", "description": "ULID" } }
+      "scriptId": {
+        "name": "id",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "runId": {
+        "name": "id",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "description": "ULID"
+        }
+      }
     },
     "responses": {
-      "Problem": { "description": "RFC 9457 problem", "content": { "application/problem+json": { "schema": {
-        "type": "object", "properties": { "type": { "type": "string" }, "title": { "type": "string" }, "status": { "type": "integer" },
-        "detail": { "type": "string" }, "errors": { "type": "object", "additionalProperties": { "type": "string" } } } } } } }
+      "Problem": {
+        "description": "RFC 9457 problem",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "status": {
+                  "type": "integer"
+                },
+                "detail": {
+                  "type": "string"
+                },
+                "errors": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
     },
     "schemas": {
-      "RunState": { "type": "string", "enum": ["pending", "queued", "starting", "running", "succeeded", "failed", "stopped", "killed", "timed_out", "lost", "cancelled", "skipped"] },
-      "Run": { "type": "object", "properties": {
-        "id": { "type": "string" }, "script_id": { "type": "string" }, "script_name": { "type": "string" }, "config_hash": { "type": "string" },
-        "state": { "$ref": "#/components/schemas/RunState" }, "trigger": { "type": "string" }, "user": { "type": "string" },
-        "concurrency_key": { "type": ["string", "null"] }, "params": { "type": "object", "description": "secrets masked" },
-        "display_argv": { "type": "array", "items": { "type": "string" } },
-        "created_at": { "type": "integer" }, "started_at": { "type": ["integer", "null"] }, "ended_at": { "type": ["integer", "null"] },
-        "exit_code": { "type": ["integer", "null"] }, "signal": { "type": ["integer", "null"] }, "truncated": { "type": "boolean" }, "error": { "type": ["string", "null"] } } }
+      "RunState": {
+        "type": "string",
+        "enum": [
+          "pending",
+          "queued",
+          "starting",
+          "running",
+          "succeeded",
+          "failed",
+          "stopped",
+          "killed",
+          "timed_out",
+          "lost",
+          "cancelled",
+          "skipped"
+        ]
+      },
+      "Run": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "script_id": {
+            "type": "string"
+          },
+          "script_name": {
+            "type": "string"
+          },
+          "config_hash": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/RunState"
+          },
+          "trigger": {
+            "type": "string"
+          },
+          "user": {
+            "type": "string"
+          },
+          "concurrency_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "params": {
+            "type": "object",
+            "description": "secrets masked"
+          },
+          "display_argv": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "created_at": {
+            "type": "integer"
+          },
+          "started_at": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "ended_at": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "exit_code": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "signal": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      }
+    },
+    "securitySchemes": {
+      "session": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "cue_session",
+        "description": "Browser session (local mode). State-changing requests also need the X-CSRF-Token header from /me."
+      },
+      "token": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "API token: cue_<id>_<secret>"
+      }
     }
-  }
+  },
+  "security": [
+    {
+      "session": []
+    },
+    {
+      "token": []
+    }
+  ]
 }

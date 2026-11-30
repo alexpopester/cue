@@ -292,3 +292,46 @@ fn example_config_is_valid() {
     assert!(loaded.errors.is_empty(), "{:#?}", loaded.errors);
     assert!(!loaded.scripts.is_empty());
 }
+
+#[test]
+fn auth_config_modes() {
+    let d = TempDir::new();
+    let cfg = ServerConfig::load(&d.0).unwrap();
+    assert_eq!(cfg.auth.mode, AuthMode::None);
+    assert_eq!(cfg.auth.token_default_days, 90);
+    assert_eq!(cfg.auth.token_inactivity_days, 30);
+    assert_eq!(cfg.auth.session_idle.as_secs(), 7 * 86400);
+
+    fs::write(
+        d.0.join("server.toml"),
+        "[auth]\nmode = \"local\"\nsession_idle = \"2h\"\ntoken_max_days = 30\n",
+    )
+    .unwrap();
+    let cfg = ServerConfig::load(&d.0).unwrap();
+    assert_eq!(cfg.auth.mode, AuthMode::Local);
+    assert_eq!(cfg.auth.session_idle.as_secs(), 7200);
+    assert_eq!(cfg.auth.token_max_days, 30);
+
+    fs::write(
+        d.0.join("server.toml"),
+        "[auth]\nmode = \"proxy\"\n[auth.proxy]\ntrusted_proxies = [\"10.0.0.0/8\"]\ngroups_header = \"Remote-Groups\"\n",
+    )
+    .unwrap();
+    let cfg = ServerConfig::load(&d.0).unwrap();
+    assert_eq!(cfg.auth.mode, AuthMode::Proxy);
+    assert!(cfg.auth.proxy.trusted_proxies[0].contains("10.9.9.9".parse().unwrap()));
+    assert_eq!(cfg.auth.proxy.user_header, "X-Forwarded-User");
+    assert_eq!(cfg.auth.proxy.groups_header, "Remote-Groups");
+
+    // Proxy mode without trusted proxies would trust anyone's headers.
+    fs::write(d.0.join("server.toml"), "[auth]\nmode = \"proxy\"\n").unwrap();
+    assert!(
+        ServerConfig::load(&d.0)
+            .unwrap_err()
+            .contains("trusted_proxies")
+    );
+    fs::write(d.0.join("server.toml"), "[auth]\nmode = \"ldap\"\n").unwrap();
+    assert!(ServerConfig::load(&d.0).is_err());
+    fs::write(d.0.join("server.toml"), "[auth]\nsession_idle = \"soon\"\n").unwrap();
+    assert!(ServerConfig::load(&d.0).is_err());
+}
