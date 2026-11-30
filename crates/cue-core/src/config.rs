@@ -200,6 +200,10 @@ pub struct ParamDef {
     pub group: Option<String>,
     #[serde(default)]
     pub visible_if: Option<BTreeMap<String, toml::Value>>,
+    /// Whatever else was written; anything not valid for the type is an
+    /// error (serde can't `deny_unknown_fields` with a flattened enum).
+    #[serde(flatten)]
+    pub rest: BTreeMap<String, toml::Value>,
 }
 
 /// Parameter types (DESIGN §6.1).
@@ -253,6 +257,18 @@ pub enum ParamKind {
 }
 
 impl ParamKind {
+    /// Keys this type accepts besides the common ones.
+    pub fn keys(&self) -> &'static [&'static str] {
+        match self {
+            Self::Text { .. } => &["multiline", "pattern", "min_len", "max_len", "validate"],
+            Self::Int { .. } | Self::Float { .. } => &["min", "max"],
+            Self::Choice { .. } => &["options", "allow_custom"],
+            Self::MultiChoice { .. } => &["options", "min", "max"],
+            Self::Path { .. } => &["options"],
+            Self::Secret | Self::Bool | Self::Date | Self::Datetime | Self::File => &[],
+        }
+    }
+
     pub fn type_name(&self) -> &'static str {
         match self {
             Self::Text { .. } => "text",
@@ -759,6 +775,14 @@ fn check_inline_refs(what: &str, parts: &[Part], kinds: &Kinds, e: &mut Errs) {
 fn compile_param(p: &ParamDef, kinds: &Kinds, allow_secret_inputs: bool, e: &mut Errs) -> Param {
     let ctx = format!("parameter {:?}", p.name);
     let mut deps = BTreeSet::new();
+    for k in p.rest.keys() {
+        if k != "type" && !p.kind.keys().contains(&k.as_str()) {
+            e.push(format!(
+                "{ctx}: unknown key {k:?} for type {:?}",
+                p.kind.type_name()
+            ));
+        }
+    }
 
     let mut pattern = None;
     let bad_range = match &p.kind {

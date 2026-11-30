@@ -6,8 +6,8 @@ stop/kill, concurrency limits and a versioned REST API. Scripts run under
 their own detached supervisor, so **restarting or upgrading Cue never kills a
 running script**.
 
-> **Status:** pre-alpha. The MVP (build-plan phases 0–4) works: config and
-> validation, runs, the API and the web UI. Auth is next. See
+> **Status:** pre-alpha. All build-plan phases (0–7) are built: runs, the API and UI, auth, schedules,
+> notifications, interactive terminals and packaging. See
 > [DESIGN.md §19](docs/DESIGN.md#19-build-plan) and [§22](docs/DESIGN.md#22-implementation-notes-mvp-2026-11-30).
 
 ## Quick start
@@ -60,16 +60,18 @@ default = true
 
 [[params]]
 name = "token"
-type = "secret"                    # masked in output, history and the API; never written to disk
+type = "secret"                    # masked in output, history and the API; not kept after the run
 visible_if = { env = "prod" }
 ```
 
 - `{x}` is always exactly one argument. It is never split or passed through a shell.
 - `{x...}` expands a list into several arguments.
 - `{?x:text}` includes `text` only when `x` is set or true.
-- Every run also gets `$RUN_ID`, `$RUN_PARAMS_JSON` (all values as JSON) and `$RUN_ARTIFACTS_DIR`.
+- Every run also gets `$RUN_ID`, `$RUN_PARAMS_JSON` (path to a JSON file of all values, deleted when the run ends) and `$RUN_ARTIFACTS_DIR`.
 
 Check config in CI with `cue validate --config <dir>` (exit code 1 on errors, `--json` available).
+
+**Every option** for script files, `server.toml`, `access.toml` and the CLI is in the [configuration reference](docs/config.md).
 
 ## API
 

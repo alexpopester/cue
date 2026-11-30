@@ -7,11 +7,11 @@ use std::path::PathBuf;
 use cue_core::access::{Perm, Scope};
 use cue_server::secret;
 use cue_server::store::{Store, TokenKind, TokenRow, UserKind};
-use lexopt::Arg::{Long, Value};
+use lexopt::Arg::{Long, Short, Value};
 use lexopt::ValueExt;
 
-pub const HELP: &str = "\
-    cue user add <name> [--display-name NAME]   (password from the terminal or stdin)
+pub const HELP: &str =
+    "    cue user add <name> [--display-name NAME]   (password from the terminal or stdin)
     cue user passwd <name>
     cue user disable|enable <name>
     cue user list [--json]
@@ -35,6 +35,7 @@ struct Args {
     scripts: Vec<String>,
     tags: Vec<String>,
     json: bool,
+    help: bool,
 }
 
 fn list(s: String) -> Vec<String> {
@@ -60,6 +61,7 @@ fn parse(parser: &mut lexopt::Parser) -> Result<Args, String> {
         scripts: Vec::new(),
         tags: Vec::new(),
         json: false,
+        help: false,
     };
     while let Some(arg) = parser.next().map_err(e)? {
         match arg {
@@ -75,6 +77,7 @@ fn parse(parser: &mut lexopt::Parser) -> Result<Args, String> {
             Long("scripts") => a.scripts = list(parser.value().map_err(e)?.string().map_err(e)?),
             Long("tags") => a.tags = list(parser.value().map_err(e)?.string().map_err(e)?),
             Long("json") => a.json = true,
+            Long("help") | Short('h') => a.help = true,
             Value(v) => a.positional.push(v.string().map_err(e)?),
             other => return Err(other.unexpected().to_string()),
         }
@@ -150,11 +153,11 @@ fn fmt_time(ms: Option<i64>) -> String {
 
 pub fn user(parser: &mut lexopt::Parser) -> Result<(), String> {
     let a = parse(parser)?;
-    let cmd = arg(&a, 0, "user subcommand")?;
-    if cmd == "help" {
+    if a.help || a.positional.first().is_some_and(|c| c == "help") {
         print!("USAGE:\n{HELP}");
         return Ok(());
     }
+    let cmd = arg(&a, 0, "user subcommand")?;
     let s = store(&a)?;
     let db = |e: rusqlite_error::E| e.to_string();
     match cmd {
@@ -239,11 +242,11 @@ fn validate_username(name: &str) -> Result<(), String> {
 
 pub fn token(parser: &mut lexopt::Parser) -> Result<(), String> {
     let a = parse(parser)?;
-    let cmd = arg(&a, 0, "token subcommand")?;
-    if cmd == "help" {
+    if a.help || a.positional.first().is_some_and(|c| c == "help") {
         print!("USAGE:\n{HELP}");
         return Ok(());
     }
+    let cmd = arg(&a, 0, "token subcommand")?;
     let s = store(&a)?;
     let db = |e: rusqlite_error::E| e.to_string();
     match cmd {

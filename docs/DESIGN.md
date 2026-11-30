@@ -642,7 +642,7 @@ Allowed runtime crates (see §21 before adding anything): `tokio`, `axum`/`hyper
 | **4. Frontend v1** | Catalog, run form, run view, history | Usable for a single user |
 | **5. Auth & authz** | local, oidc, proxy, sessions, CSRF, tokens, access.toml, audit | Keycloak and Authelia login works, and permissions are enforced |
 | **6. Ops features** | Artifacts and results, schedules, notifications, retention, PTY mode, metrics | Feature-complete v1 |
-| **7. Hardening & release** | Playwright tests, docs, packaging (musl, macOS, Docker, Nix, Homebrew), `cargo-dist` | 1.0 |
+| **7. Hardening & release** (built) | Playwright tests, docs ([config reference](config.md)), packaging (static musl binary, Docker, Nix, systemd). macOS/arm64 builds, Homebrew and `cargo-dist` are deferred. | 1.0 |
 
 ---
 
@@ -700,7 +700,7 @@ What phases 0–4 actually built, and where it differs from the sections above:
 | Outbound HTTP | `httpc.rs` is always built (plain http). HTTPS needs the `tls` feature, which `oidc` and `just build` enable. Without it, `https://` channels fail with a clear message. |
 | collect | Templated absolute globs (wildcards only in the last segment, no secret parameters) are rendered at submit into `collect.json`. When the run ends they are copied into the artifacts, before the end event. Only files inside `allowed_collect_roots` qualify, checked after canonicalizing, so `..` in parameter values and escaping symlinks are refused. Name clashes get `-1` suffixes; limits are 200 files and 1 GB. Problems go to a `_cue_collect.log` artifact. |
 | Subscriptions | Personal subscriptions (`/me/subscriptions`, Profile page): script, events, `ntfy` or `webhook`, URL. URLs must match an admin-set prefix list (`[subscriptions] url_prefixes`, default `https://ntfy.sh/`, empty disables), which stops users pointing the server at internal addresses. The list is checked when a subscription is created and again at delivery. At delivery, a subscriber only gets runs they could see (`view_runs:all`, or `:own` for their own runs); disabled users get nothing. Email isn't built (use ntfy's email forwarding or an Apprise channel). |
-| Not yet built | PTY / interactive mode (needs WebSockets: axum `ws`, about 10 crates, plus xterm.js), `file` params. Config using unbuilt features is rejected at load with a clear error rather than silently ignored. |
+| Not yet built | `file` (upload) parameters. Config that uses them is rejected at load with a clear error rather than silently ignored. |
 | Dependencies | 85 third-party crates in the default `cue` binary (Linux, normal deps); 96 with `tls`/`oidc` (what `just build` and the Docker image ship). Phase 6 added `sha2` and hyper's client half (`try-lock`, `want`). Before that: 82. The auth phase added 13 RustCrypto crates (argon2, BLAKE2b), and moving to rusqlite 0.41 for RUSTSEC-2026-0459 removed 3. The `oidc` feature adds 13 more (95): rustls, rustls-webpki, rustls-pki-types, ring, untrusted, getrandom 0.2 (pulled by ring, alongside our 0.3), tokio-rustls, webpki-roots, zeroize, subtle, once_cell, try-lock and want. webpki-roots' CA data is CDLA-Permissive-2.0, allowed in `deny.toml` for that crate only. 56 npm packages at build time, all published at least 7 days before install. `cargo deny` passes. Minimum Rust is 1.89 (rusqlite 0.41). |
 
 ### Containers (2026-11-30)
@@ -739,3 +739,9 @@ What phases 0–4 actually built, and where it differs from the sections above:
   - `web/e2e/serve.sh` starts the release binary with a throwaway config and two users.
   - Six tests: login and logout, permission filtering, running a script with live output, the interactive terminal (typing into xterm.js), "Schedule this", and API tokens.
   - The dev shell provides nixpkgs' browsers; CI uses `playwright install --with-deps chromium`. Run locally with `just e2e`.
+
+### Docs and hardening (phase 7, 2026-11-30)
+
+- [docs/config.md](config.md) is the user reference: script files, templates, parameters, sources, schedules, `collect`, results, `server.toml`, `access.toml`, the CLI and environment variables. It was written from the serde types and validation code, not from §5–§6, which describe some things differently (`shell`, schedule `id`/`cron`, `files.recursive`, `step`, `date` `format`) that weren't built.
+- Unknown keys in `[[params]]` are now errors, like everywhere else. Serde can't `deny_unknown_fields` on a struct with a flattened enum, so `ParamDef` keeps a catch-all map, which is checked against the keys each type accepts. A key valid for another type (`multiline` on an `int`) is an error too.
+- Every CLI command accepts `-h`/`--help`.
