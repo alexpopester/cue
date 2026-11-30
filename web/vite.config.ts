@@ -12,6 +12,6 @@ export default defineConfig({
 	],
 	server: {
 		// `just dev-server` runs the API on 7070.
-		proxy: { '/api': 'http://127.0.0.1:7070', '/healthz': 'http://127.0.0.1:7070' }
+		proxy: { '/api': { target: 'http://127.0.0.1:7070', ws: true }, '/healthz': 'http://127.0.0.1:7070' }
 	}
 });

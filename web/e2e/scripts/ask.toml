@@ -1,0 +1,5 @@
+name = "Ask"
+description = "Interactive: asks for a name."
+tags = ["demo"]
+interactive = true
+command = ["sh", "-c", 'printf "name? "; read name; echo "nice to meet you, $name"']

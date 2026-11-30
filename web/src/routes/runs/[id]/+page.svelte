@@ -5,6 +5,7 @@
 	import { duration, isActive, triggerLabel } from '$lib/format';
 	import ResultCard from '$lib/ResultCard.svelte';
 	import ArtifactList from '$lib/ArtifactList.svelte';
+	import Terminal from '$lib/Terminal.svelte';
 	import StateBadge from '$lib/StateBadge.svelte';
 
 	type Stream = 'stdout' | 'stderr' | 'system' | 'pty';
@@ -151,6 +152,9 @@
 
 	<ArtifactList runId={run.id} active={isActive(run.state)} />
 
+	{#if run.interactive}
+		<Terminal runId={run.id} live={isActive(run.state)} />
+	{:else}
 	<div class="row toolbar">
 		<label class="check"><input type="checkbox" bind:checked={show.stdout} /> stdout</label>
 		<label class="check"><input type="checkbox" bind:checked={show.stderr} /> stderr</label>
@@ -168,6 +172,7 @@
 			<div class="line system">{run.state === 'queued' ? 'Waiting for a free slot…' : isActive(run.state) ? 'Waiting for output…' : 'No output.'}</div>
 		{/each}
 	</div>
+	{/if}
 {:else}
 	<p class="muted">Loading…</p>
 {/if}

@@ -1,0 +1,7 @@
+[admins]
+users = ["admin"]
+
+[[grant]]
+users = ["alice"]
+tags = ["demo"]
+permissions = ["view", "run", "view_runs:own", "stop_runs:own", "schedule"]

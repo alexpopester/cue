@@ -57,6 +57,8 @@ export type Run = {
 	error: string | null;
 	/** Whether the caller may stop/kill this run. */
 	can_stop?: boolean;
+	/** Runs on a PTY with a live terminal. */
+	interactive?: boolean;
 	/** The result card the script wrote (detail view only). */
 	result?: RunResult | null;
 	result_error?: string | null;
