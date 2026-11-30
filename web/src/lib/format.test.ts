@@ -68,3 +68,31 @@ test('oidcLoginHref sends the browser to the server-side OIDC start', async () =
 	assert.equal(oidcLoginHref('/runs?state=failed'), '/api/v1/auth/oidc/login?next=%2Fruns%3Fstate%3Dfailed');
 	assert.equal(oidcLoginHref('//evil.example'), '/api/v1/auth/oidc/login');
 });
+
+test('formatBytes uses binary units', async () => {
+	const { formatBytes } = await import('./format.ts');
+	assert.equal(formatBytes(0), '0 B');
+	assert.equal(formatBytes(1023), '1023 B');
+	assert.equal(formatBytes(1536), '1.5 KB');
+	assert.equal(formatBytes(5 * 1024 * 1024), '5.0 MB');
+	assert.equal(formatBytes(3 * 1024 ** 3), '3.0 GB');
+});
+
+test('triggerLabel makes schedule triggers readable', async () => {
+	const { triggerLabel } = await import('./format.ts');
+	assert.equal(triggerLabel('manual'), 'manual');
+	assert.equal(triggerLabel('api'), 'API');
+	assert.equal(triggerLabel('schedule:file:backup:nightly'), 'schedule: nightly');
+	assert.equal(triggerLabel('schedule:user:12'), 'schedule #12');
+});
+
+test('previewKind picks a safe inline preview', async () => {
+	const { previewKind } = await import('./format.ts');
+	assert.equal(previewKind('image/png'), 'image');
+	assert.equal(previewKind('image/svg+xml'), 'link', 'SVG can carry script: open it sandboxed instead');
+	assert.equal(previewKind('text/plain; charset=utf-8'), 'text');
+	assert.equal(previewKind('text/csv; charset=utf-8'), 'text');
+	assert.equal(previewKind('application/json'), 'text');
+	assert.equal(previewKind('text/html; charset=utf-8'), 'link');
+	assert.equal(previewKind('application/zip'), 'link');
+});

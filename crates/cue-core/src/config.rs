@@ -58,7 +58,121 @@ pub struct ScriptDef {
     #[serde(default)]
     pub allow_secret_inputs: bool,
     #[serde(default)]
+    pub retention: ScriptRetention,
+    #[serde(default)]
+    pub schedules: Vec<ScheduleDef>,
+    #[serde(default)]
+    pub notify: Vec<ScriptNotify>,
+    #[serde(default)]
     pub params: Vec<ParamDef>,
+}
+
+/// Run events a notification rule can match (DESIGN §11.2).
+pub const NOTIFY_EVENTS: [&str; 9] = [
+    "started",
+    "succeeded",
+    "failed",
+    "stopped",
+    "killed",
+    "timed_out",
+    "lost",
+    "cancelled",
+    "skipped",
+];
+
+fn check_events(on: &[String]) -> Result<(), String> {
+    if on.is_empty() {
+        return Err("`on` needs at least one event".into());
+    }
+    match on.iter().find(|e| !NOTIFY_EVENTS.contains(&e.as_str())) {
+        Some(bad) => Err(format!(
+            "unknown event {bad:?} (expected one of: {})",
+            NOTIFY_EVENTS.join(", ")
+        )),
+        None => Ok(()),
+    }
+}
+
+/// `[[notify]]` in a script file: send these events to a channel.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScriptNotify {
+    pub on: Vec<String>,
+    pub channel: String,
+}
+
+/// What to do when a schedule's time passed while Cue was down.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnMissed {
+    /// Wait for the next time (default).
+    #[default]
+    Skip,
+    /// Run once now, however many times were missed.
+    RunOnce,
+}
+
+/// `[[schedules]]` in a script file (DESIGN §11.1).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleDef {
+    pub name: Option<String>,
+    pub when: String,
+    #[serde(default)]
+    pub timezone: Option<String>,
+    #[serde(default)]
+    pub params: BTreeMap<String, toml::Value>,
+    #[serde(default)]
+    pub on_missed: OnMissed,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// Recorded as the run's user. File schedules are trusted config.
+    pub run_as: Option<String>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// A validated schedule.
+#[derive(Debug, Clone)]
+pub struct Schedule {
+    pub name: String,
+    pub when_src: String,
+    pub when: crate::cron::When,
+    pub timezone: String,
+    pub tz: crate::tz::Tz,
+    pub params: serde_json::Map<String, serde_json::Value>,
+    pub on_missed: OnMissed,
+    pub enabled: bool,
+    pub run_as: String,
+}
+
+pub fn toml_to_json(v: &toml::Value) -> serde_json::Value {
+    use serde_json::Value as J;
+    match v {
+        toml::Value::String(s) => J::String(s.clone()),
+        toml::Value::Integer(i) => J::from(*i),
+        toml::Value::Float(f) => serde_json::Number::from_f64(*f)
+            .map(J::Number)
+            .unwrap_or(J::Null),
+        toml::Value::Boolean(b) => J::Bool(*b),
+        toml::Value::Datetime(d) => J::String(d.to_string()),
+        toml::Value::Array(a) => J::Array(a.iter().map(toml_to_json).collect()),
+        toml::Value::Table(t) => J::Object(
+            t.iter()
+                .map(|(k, v)| (k.clone(), toml_to_json(v)))
+                .collect(),
+        ),
+    }
+}
+
+/// Per-script overrides of the global retention limits (DESIGN §11.4).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScriptRetention {
+    pub keep_days: Option<u32>,
+    pub keep_runs: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -239,6 +353,11 @@ pub struct Script {
     pub on_limit: OnLimit,
     pub concurrency_key: Option<Vec<Part>>,
     pub max_output: Option<u64>,
+    pub retention: ScriptRetention,
+    /// Declared artifact patterns (shown as placeholders when missing).
+    pub artifacts: Vec<String>,
+    pub schedules: Vec<Schedule>,
+    pub notify: Vec<ScriptNotify>,
     pub params: Vec<Param>,
     /// Indices into `params`, dependencies first.
     pub order: Vec<usize>,
@@ -470,7 +589,10 @@ fn compile(
     if def.interactive {
         e.push("interactive (PTY) mode is not implemented yet");
     }
-    for pat in def.collect.iter().chain(&def.artifacts) {
+    if !def.collect.is_empty() {
+        e.push("collect is not implemented yet (write files to $RUN_ARTIFACTS_DIR instead)");
+    }
+    for pat in &def.artifacts {
         e.take(crate::glob::validate(pat));
     }
 
@@ -487,6 +609,49 @@ fn compile(
         ));
         Vec::new()
     });
+
+    for n in &def.notify {
+        e.take(check_events(&n.on).map_err(|m| format!("notify: {m}")));
+    }
+    let mut schedules = Vec::new();
+    for (i, sd) in def.schedules.iter().enumerate() {
+        let name = sd.name.clone().unwrap_or_else(|| (i + 1).to_string());
+        let ctx = format!("schedule {name:?}");
+        if schedules.iter().any(|s: &Schedule| s.name == name) {
+            e.push(format!("duplicate schedule name {name:?}"));
+            continue;
+        }
+        let when = e.take(crate::cron::When::parse(&sd.when).map_err(|m| format!("{ctx}: {m}")));
+        let timezone = sd.timezone.clone().unwrap_or_else(|| "UTC".into());
+        let tz =
+            e.take(crate::tz::Tz::load(&timezone).map_err(|m| format!("{ctx}: time zone: {m}")));
+        for k in sd.params.keys() {
+            match params.iter().find(|p| &p.name == k) {
+                None => e.push(format!("{ctx}: unknown parameter {k:?}")),
+                Some(p) if p.kind == ParamKind::Secret => e.push(format!(
+                    "{ctx}: secret parameter {k:?} can't be set in a schedule"
+                )),
+                Some(_) => {}
+            }
+        }
+        if let (Some(when), Some(tz)) = (when, tz) {
+            schedules.push(Schedule {
+                name,
+                when_src: sd.when.trim().to_string(),
+                when,
+                timezone,
+                tz,
+                params: sd
+                    .params
+                    .iter()
+                    .map(|(k, v)| (k.clone(), toml_to_json(v)))
+                    .collect(),
+                on_missed: sd.on_missed,
+                enabled: sd.enabled,
+                run_as: sd.run_as.clone().unwrap_or_else(|| "schedule".into()),
+            });
+        }
+    }
 
     if !e.0.is_empty() {
         return Err(e.0);
@@ -508,6 +673,10 @@ fn compile(
         on_limit: def.on_limit,
         concurrency_key,
         max_output,
+        retention: def.retention,
+        artifacts: def.artifacts,
+        schedules,
+        notify: def.notify.clone(),
         params,
         order,
     })
@@ -790,6 +959,11 @@ pub struct ServerConfig {
     pub auth: AuthConfig,
     pub runner: RunnerConfig,
     pub retention: RetentionConfig,
+    pub metrics: MetricsConfig,
+    /// Notification channels by name (DESIGN §11.2).
+    pub channels: BTreeMap<String, ChannelConfig>,
+    /// Server-wide notification rules.
+    pub notify: Vec<NotifyRule>,
 }
 
 impl Default for ServerConfig {
@@ -802,6 +976,9 @@ impl Default for ServerConfig {
             auth: AuthConfig::default(),
             runner: RunnerConfig::default(),
             retention: RetentionConfig::default(),
+            metrics: MetricsConfig::default(),
+            channels: BTreeMap::new(),
+            notify: Vec::new(),
         }
     }
 }
@@ -1037,11 +1214,61 @@ impl Default for RunnerConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelKind {
+    /// JSON POST signed with HMAC-SHA256 (`X-Cue-Signature: sha256=...`).
+    Webhook,
+    /// ntfy.sh or a self-hosted ntfy topic URL.
+    Ntfy,
+    /// An Apprise API endpoint (email, Slack, Matrix, ...).
+    Apprise,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChannelConfig {
+    #[serde(rename = "type")]
+    pub kind: ChannelKind,
+    pub url: String,
+    /// webhook: the HMAC key; ntfy/apprise: sent as a bearer token.
+    pub secret_file: Option<PathBuf>,
+    #[serde(skip)]
+    pub secret: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NotifyRule {
+    pub on: Vec<String>,
+    pub channel: String,
+    /// Only scripts with one of these tags (empty: any).
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// Only these scripts (empty: any).
+    #[serde(default)]
+    pub scripts: Vec<String>,
+}
+
+/// Prometheus `/metrics` (DESIGN §15). Off by default.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct MetricsConfig {
+    pub enabled: bool,
+    /// Require `Authorization: Bearer <contents>` to scrape.
+    pub token_file: Option<PathBuf>,
+    #[serde(skip)]
+    pub token: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct RetentionConfig {
     pub keep_days: u32,
     pub keep_runs: u32,
+    /// Artifacts are deleted this long after a run ends; the run record stays.
+    pub keep_artifacts_days: u32,
+    pub audit_keep_days: u32,
 }
 
 impl Default for RetentionConfig {
@@ -1049,6 +1276,8 @@ impl Default for RetentionConfig {
         Self {
             keep_days: 90,
             keep_runs: 1000,
+            keep_artifacts_days: 30,
+            audit_keep_days: 365,
         }
     }
 }
@@ -1069,6 +1298,56 @@ impl ServerConfig {
                     ));
                 }
                 let mut cfg = cfg;
+                for (name, ch) in cfg.channels.iter_mut() {
+                    if !(ch.url.starts_with("https://") || ch.url.starts_with("http://")) {
+                        return Err(format!(
+                            "{}: channel {name:?}: url must be http(s)",
+                            path.display()
+                        ));
+                    }
+                    if let Some(file) = &ch.secret_file {
+                        let p = if file.is_absolute() {
+                            file.clone()
+                        } else {
+                            config_dir.join(file)
+                        };
+                        let s = std::fs::read_to_string(&p).map_err(|e| {
+                            format!(
+                                "{}: channel {name:?}: secret_file {}: {e}",
+                                path.display(),
+                                p.display()
+                            )
+                        })?;
+                        ch.secret = Some(s.trim().to_string()).filter(|s| !s.is_empty());
+                    }
+                }
+                for (i, r) in cfg.notify.iter().enumerate() {
+                    check_events(&r.on)
+                        .map_err(|m| format!("{}: notify #{}: {m}", path.display(), i + 1))?;
+                    if !cfg.channels.contains_key(&r.channel) {
+                        return Err(format!(
+                            "{}: notify #{}: unknown channel {:?}",
+                            path.display(),
+                            i + 1,
+                            r.channel
+                        ));
+                    }
+                }
+                if let Some(file) = &cfg.metrics.token_file {
+                    let p = if file.is_absolute() {
+                        file.clone()
+                    } else {
+                        config_dir.join(file)
+                    };
+                    let t = std::fs::read_to_string(&p).map_err(|e| {
+                        format!(
+                            "{}: metrics.token_file {}: {e}",
+                            path.display(),
+                            p.display()
+                        )
+                    })?;
+                    cfg.metrics.token = Some(t.trim().to_string()).filter(|t| !t.is_empty());
+                }
                 if cfg.auth.mode == AuthMode::Oidc {
                     cfg.auth
                         .oidc

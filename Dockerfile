@@ -37,8 +37,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 # --- runtime ----------------------------------------------------------------
 FROM ${ALPINE_IMAGE}
-# tini reaps orphaned script processes (Cue's supervisors detach from it).
-RUN apk add --no-cache tini ca-certificates \
+# tini reaps orphaned script processes (Cue's supervisors detach from it);
+# tzdata lets schedules use IANA time zones.
+RUN apk add --no-cache tini ca-certificates tzdata \
     && addgroup -S -g 10001 cue \
     && adduser -S -D -H -u 10001 -G cue -h /var/lib/cue cue \
     && mkdir -p /etc/cue /var/lib/cue \

@@ -85,7 +85,44 @@ CREATE INDEX runs_user ON runs (user, id);
 -- OIDC sessions keep the ID token as the id_token_hint for IdP logout.
 ALTER TABLE sessions ADD COLUMN id_token TEXT;
 "#,
+    r#"
+-- Retention: artifacts expire before the run record (DESIGN §11.4).
+ALTER TABLE runs ADD COLUMN artifacts_pruned INTEGER NOT NULL DEFAULT 0;
+"#,
+    r#"
+-- Result cards (DESIGN §8.2): validated JSON, or why it was rejected.
+ALTER TABLE runs ADD COLUMN result TEXT;
+ALTER TABLE runs ADD COLUMN result_error TEXT;
+"#,
+    r#"
+-- Schedules (DESIGN §11.1): user-created ones, and firing state for both
+-- user and file-defined schedules (keyed "user:<id>" / "file:<script>:<name>").
+CREATE TABLE schedules (
+    id         INTEGER PRIMARY KEY,
+    owner_id   INTEGER REFERENCES users (id) ON DELETE CASCADE,
+    script_id  TEXT NOT NULL,
+    name       TEXT NOT NULL,
+    when_spec  TEXT NOT NULL,
+    timezone   TEXT NOT NULL,
+    params     TEXT NOT NULL,
+    on_missed  TEXT NOT NULL,
+    enabled    INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE schedule_state (
+    key           TEXT PRIMARY KEY,
+    spec          TEXT NOT NULL,
+    next_at       INTEGER,
+    last_fired_at INTEGER,
+    last_run_id   TEXT,
+    last_error    TEXT
+);
+"#,
 ];
+
+#[path = "store_schedules.rs"]
+mod schedules;
+pub use schedules::*;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RunRow {
@@ -367,3 +404,132 @@ mod tests;
 #[path = "store_auth.rs"]
 mod auth;
 pub use auth::*;
+
+/// SQL list of terminal states (DESIGN §7.1).
+const TERMINAL: &str =
+    "('succeeded','failed','stopped','killed','timed_out','lost','cancelled','skipped')";
+
+fn run_ids(rows: Vec<String>) -> Vec<RunId> {
+    rows.iter().filter_map(|s| s.parse().ok()).collect()
+}
+
+/// Retention queries (DESIGN §11.4). Only terminal runs are ever candidates.
+impl Store {
+    /// Scripts that have finished runs (including scripts no longer in config).
+    pub fn scripts_with_finished_runs(&self) -> Result<Vec<String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT DISTINCT script_id FROM runs WHERE state IN {TERMINAL} ORDER BY script_id"
+        ))?;
+        stmt.query_map([], |r| r.get(0))?.collect()
+    }
+
+    /// Finished runs of `script` beyond the newest `keep_runs` (0 = no count
+    /// limit) or that ended before `cutoff_ms` (`None` = no age limit).
+    pub fn prune_candidates(
+        &self,
+        script: &str,
+        keep_runs: u32,
+        cutoff_ms: Option<i64>,
+    ) -> Result<Vec<RunId>> {
+        let keep = if keep_runs == 0 {
+            -1
+        } else {
+            i64::from(keep_runs)
+        };
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id FROM runs WHERE script_id = ?1 AND state IN {TERMINAL} AND (
+                 (?2 >= 0 AND id NOT IN (SELECT id FROM runs WHERE script_id = ?1 AND state IN {TERMINAL}
+                                          ORDER BY id DESC LIMIT max(?2, 0)))
+              OR (?3 IS NOT NULL AND COALESCE(ended_at, created_at) < ?3))"
+        ))?;
+        let rows = stmt
+            .query_map(params![script, keep, cutoff_ms], |r| r.get(0))?
+            .collect::<Result<Vec<String>>>()?;
+        Ok(run_ids(rows))
+    }
+
+    pub fn delete_runs(&self, ids: &[RunId]) -> Result<usize> {
+        let conn = self.conn();
+        let mut n = 0;
+        for id in ids {
+            n += conn.execute("DELETE FROM runs WHERE id = ?1", [id.to_string()])?;
+        }
+        Ok(n)
+    }
+
+    /// Finished runs whose artifacts are due for deletion.
+    pub fn artifact_prune_candidates(&self, cutoff_ms: i64) -> Result<Vec<RunId>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id FROM runs WHERE state IN {TERMINAL} AND artifacts_pruned = 0
+             AND COALESCE(ended_at, created_at) < ?1"
+        ))?;
+        let rows = stmt
+            .query_map([cutoff_ms], |r| r.get(0))?
+            .collect::<Result<Vec<String>>>()?;
+        Ok(run_ids(rows))
+    }
+
+    pub fn mark_artifacts_pruned(&self, id: RunId) -> Result<()> {
+        self.conn().execute(
+            "UPDATE runs SET artifacts_pruned = 1 WHERE id = ?1",
+            [id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_audit_before(&self, ts: i64) -> Result<usize> {
+        self.conn()
+            .execute("DELETE FROM audit_events WHERE at < ?1", [ts])
+    }
+
+    #[cfg(test)]
+    pub fn set_run_dir_for_test(&self, id: RunId, dir: &Path) {
+        self.conn()
+            .execute(
+                "UPDATE runs SET run_dir = ?2 WHERE id = ?1",
+                params![id.to_string(), dir.to_string_lossy()],
+            )
+            .unwrap();
+    }
+}
+
+impl Store {
+    pub fn count_runs(&self) -> Result<i64> {
+        self.conn()
+            .query_row("SELECT count(*) FROM runs", [], |r| r.get(0))
+    }
+}
+
+/// Result cards (DESIGN §8.2).
+impl Store {
+    pub fn set_result(
+        &self,
+        id: RunId,
+        result: Option<&serde_json::Value>,
+        error: Option<&str>,
+    ) -> Result<()> {
+        self.conn().execute(
+            "UPDATE runs SET result = ?2, result_error = ?3 WHERE id = ?1",
+            params![id.to_string(), result.map(|r| r.to_string()), error],
+        )?;
+        Ok(())
+    }
+
+    /// (result, result_error) for a run.
+    pub fn run_result(&self, id: RunId) -> Result<(Option<serde_json::Value>, Option<String>)> {
+        self.conn()
+            .query_row(
+                "SELECT result, result_error FROM runs WHERE id = ?1",
+                [id.to_string()],
+                |r| {
+                    let res: Option<String> = r.get(0)?;
+                    Ok((res.and_then(|s| serde_json::from_str(&s).ok()), r.get(1)?))
+                },
+            )
+            .optional()
+            .map(Option::unwrap_or_default)
+    }
+}

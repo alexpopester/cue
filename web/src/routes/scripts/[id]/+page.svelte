@@ -3,6 +3,7 @@
 	import { goto } from '$app/navigation';
 	import { api, ApiError, shellQuote, type Param, type Resolution, type ScriptDetail } from '$lib/api';
 	import { prefillFromQuery, toQuery } from '$lib/format';
+	import ScheduleForm from '$lib/ScheduleForm.svelte';
 
 	const id = $derived(page.params.id ?? '');
 	let script = $state<ScriptDetail | null>(null);
@@ -199,6 +200,7 @@
 			<button type="button" onclick={copyLink}>{copied ? 'Copied' : 'Copy link'}</button>
 		</div>
 	</form>
+	<ScheduleForm {script} values={values} />
 {/if}
 
 <style>

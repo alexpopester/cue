@@ -2,7 +2,9 @@
 	import { page } from '$app/state';
 	import { api, ApiError, shellQuote, type Run } from '$lib/api';
 	import { AnsiParser, type Segment } from '$lib/ansi';
-	import { duration, isActive } from '$lib/format';
+	import { duration, isActive, triggerLabel } from '$lib/format';
+	import ResultCard from '$lib/ResultCard.svelte';
+	import ArtifactList from '$lib/ArtifactList.svelte';
 	import StateBadge from '$lib/StateBadge.svelte';
 
 	type Stream = 'stdout' | 'stderr' | 'system' | 'pty';
@@ -127,11 +129,13 @@
 	</div>
 	{#if actionError}<p class="error">{actionError}</p>{/if}
 
+	<ResultCard result={run.result} error={run.result_error} />
+
 	<div class="meta card">
 		<div><span class="muted">Duration</span><strong>{duration(elapsed)}</strong></div>
 		<div><span class="muted">Exit</span><strong>{run.exit_code ?? (run.signal ? `signal ${run.signal}` : '—')}</strong></div>
 		<div><span class="muted">Started</span><strong>{run.started_at ? new Date(run.started_at).toLocaleString() : 'not yet'}</strong></div>
-		<div><span class="muted">By</span><strong>{run.user} · {run.trigger}</strong></div>
+		<div><span class="muted">By</span><strong>{run.user} · {triggerLabel(run.trigger)}</strong></div>
 		{#if Object.keys(run.params).length}
 			<div class="wide">
 				<span class="muted">Parameters</span>
@@ -144,6 +148,8 @@
 		{#if run.error}<div class="wide error">{run.error}</div>{/if}
 		{#if run.truncated}<div class="wide warn">Output was truncated at the script's max_output limit.</div>{/if}
 	</div>
+
+	<ArtifactList runId={run.id} active={isActive(run.state)} />
 
 	<div class="row toolbar">
 		<label class="check"><input type="checkbox" bind:checked={show.stdout} /> stdout</label>

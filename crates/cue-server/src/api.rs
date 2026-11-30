@@ -47,6 +47,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/events", get(events))
         .route("/admin/config", get(config_status))
         .merge(crate::api_auth::routes())
+        .merge(crate::api_ops::routes())
         .fallback(|| async { problem(StatusCode::NOT_FOUND, "Not found", "no such API route") })
 }
 
@@ -245,7 +246,7 @@ fn visible_script(
 }
 
 /// A run `id` may see, or 404.
-fn visible_run(st: &AppState, id: &Identity, run_id: &str) -> ApiResult<RunRow> {
+pub(crate) fn visible_run(st: &AppState, id: &Identity, run_id: &str) -> ApiResult<RunRow> {
     let run_id = parse_run_id(run_id)?;
     let row = st
         .store
@@ -465,7 +466,7 @@ async fn get_run(
     Path(run_id): Path<String>,
 ) -> ApiResult<Response> {
     let row = visible_run(&st, &id, &run_id)?;
-    ok(run_view_for(&st, &id, &row))
+    ok(with_result(&st, run_view_for(&st, &id, &row), row.id))
 }
 
 async fn stop_impl(
@@ -549,7 +550,7 @@ async fn config_status(
 // ---------------------------------------------------------------------------
 
 /// mpsc receiver as a `Stream` (avoids a tokio-stream dependency).
-struct RxStream<T>(mpsc::Receiver<T>);
+pub(crate) struct RxStream<T>(pub(crate) mpsc::Receiver<T>);
 
 impl<T> futures_core::Stream for RxStream<T> {
     type Item = T;
@@ -676,7 +677,7 @@ async fn stream_output(
             let _ = tx
                 .send(Ok(Event::default()
                     .event("end")
-                    .data(run_view(&done).to_string())))
+                    .data(with_result(&st, run_view(&done), done.id).to_string())))
                 .await;
             return;
         }
@@ -711,4 +712,14 @@ async fn events(State(st): State<Arc<AppState>>, Extension(id): Extension<Identi
     Sse::new(RxStream(rx))
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
         .into_response()
+}
+
+/// Add the result card (DESIGN §8.2) to a run view.
+fn with_result(st: &AppState, mut v: J, id: RunId) -> J {
+    let (result, error) = st.store.run_result(id).unwrap_or_default();
+    if let J::Object(m) = &mut v {
+        m.insert("result".into(), result.unwrap_or(J::Null));
+        m.insert("result_error".into(), json!(error));
+    }
+    v
 }

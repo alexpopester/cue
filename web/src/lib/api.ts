@@ -57,7 +57,41 @@ export type Run = {
 	error: string | null;
 	/** Whether the caller may stop/kill this run. */
 	can_stop?: boolean;
+	/** The result card the script wrote (detail view only). */
+	result?: RunResult | null;
+	result_error?: string | null;
 };
+
+export type RunResult = {
+	summary?: string;
+	status?: 'ok' | 'warning' | 'error' | 'info';
+	fields?: Record<string, string | number | boolean | null>;
+	links?: { label: string; url: string }[];
+};
+export type Artifact = { path: string; size: number; mime: string };
+export type Artifacts = { items: Artifact[]; declared: { pattern: string; found: boolean }[] };
+export type Schedule = {
+	key: string;
+	kind: 'file' | 'user';
+	id: number | null;
+	script: string;
+	name: string;
+	when: string;
+	timezone: string;
+	on_missed: 'skip' | 'run_once';
+	enabled: boolean;
+	params: Record<string, unknown>;
+	owner: string;
+	can_edit: boolean;
+	next_at: number | null;
+	last_fired_at: number | null;
+	last_run_id: string | null;
+	last_error: string | null;
+};
+export type NewSchedule = { script: string; name?: string; when: string; timezone?: string; params?: Record<string, unknown>; on_missed?: 'skip' | 'run_once' };
+export type Storage = { runs: number; runs_bytes: number; database_bytes: number; retention: Record<string, number> };
+export type Delivery = { id: string; at: number; channel: string; event: string; run_id: string; ok: boolean; attempts: number; error: string | null };
+export type AuditEvent = { id: number; at: number; actor: string; action: string; target: string | null; detail: unknown };
 
 export type Page<T> = { items: T[]; next_cursor: string | null };
 export type ConfigStatus = { scripts: number; errors: { file: string; message: string }[]; loaded_at: number };
@@ -157,7 +191,18 @@ export const api = {
 		post<Token & { token: string }>('/me/tokens', { name, expires_days }),
 	revokeToken: (id: string) => del(`/me/tokens/${encodeURIComponent(id)}`),
 	sessions: () => req<{ items: Session[] }>('/me/sessions'),
-	revokeSession: (id: string) => del(`/me/sessions/${encodeURIComponent(id)}`)
+	revokeSession: (id: string) => del(`/me/sessions/${encodeURIComponent(id)}`),
+	artifacts: (run: string) => req<Artifacts>(`/runs/${run}/artifacts`),
+	artifactUrl: (run: string, path: string) => `/api/v1/runs/${run}/artifacts/${path.split('/').map(encodeURIComponent).join('/')}`,
+	link: (run: string, path: string) => post<{ url: string; expires_at: number }>(`/runs/${run}/links`, { path }),
+	schedules: () => req<{ items: Schedule[] }>('/schedules'),
+	createSchedule: (s: NewSchedule) => post<Schedule>('/schedules', s),
+	setScheduleEnabled: (id: number, enabled: boolean) => req<Schedule>(`/schedules/${id}`, { method: 'PATCH', body: JSON.stringify({ enabled }) }),
+	deleteSchedule: (id: number) => del(`/schedules/${id}`),
+	storage: () => req<Storage>('/admin/storage'),
+	runRetention: () => post<{ runs: number; artifact_dirs: number; audit: number }>('/admin/retention', {}),
+	notifications: () => req<{ items: Delivery[] }>('/admin/notifications'),
+	audit: (cursor?: string) => req<Page<AuditEvent>>(`/admin/audit${cursor ? `?cursor=${cursor}` : ''}`)
 };
 
 /** Display argv as a copy-pasteable shell line. */

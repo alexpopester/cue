@@ -55,6 +55,8 @@
 		{#if session.me}
 			<a href="/" class:active={active('/')}>Scripts</a>
 			<a href="/runs" class:active={active('/runs')}>History</a>
+			<a href="/schedules" class:active={active('/schedules')}>Schedules</a>
+			{#if session.me.admin}<a href="/admin" class:active={active('/admin')}>Admin</a>{/if}
 			<span class="spacer"></span>
 			{#if session.info?.mode !== 'none'}
 				<a href="/profile" class="user" class:active={active('/profile')} title="Profile and API tokens">

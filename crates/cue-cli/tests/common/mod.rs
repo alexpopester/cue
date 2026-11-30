@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 pub mod idp;
+pub mod receiver;
 
 pub struct Env {
     pub root: PathBuf,

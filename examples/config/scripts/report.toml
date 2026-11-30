@@ -1,0 +1,23 @@
+# Artifacts and a result card (DESIGN §8): files left in $RUN_ARTIFACTS_DIR are
+# kept and downloadable; $RUN_RESULT_JSON becomes the card above the output.
+name = "Disk report (demo)"
+description = "Writes a CSV and an HTML report, plus a result card."
+group = "Demo"
+tags = ["demo"]
+artifacts = ["disk.csv", "report.html"]
+command = ["sh", "-c", '''
+echo "Collecting disk usage..."
+df -P | awk 'NR > 1 {{ print $6 "," $5 }}' > "$RUN_ARTIFACTS_DIR/disk.csv"
+count=$(wc -l < "$RUN_ARTIFACTS_DIR/disk.csv")
+printf '<h1>Disk report</h1><pre>%s</pre>' "$(cat "$RUN_ARTIFACTS_DIR/disk.csv")" > "$RUN_ARTIFACTS_DIR/report.html"
+printf '{{"summary": "Checked %s filesystems", "status": "ok", "fields": {{"filesystems": %s}}}}' "$count" "$count" > "$RUN_RESULT_JSON"
+echo "done"
+''']
+
+# A file-defined schedule (DESIGN §11.1). Disabled so the demo stays quiet;
+# set enabled = true to see it on the Schedules page and in history.
+[[schedules]]
+name = "weekday mornings"
+when = "0 9 * * 1-5"
+timezone = "UTC"
+enabled = false
