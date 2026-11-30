@@ -356,6 +356,8 @@ pub struct Script {
     pub retention: ScriptRetention,
     /// Declared artifact patterns (shown as placeholders when missing).
     pub artifacts: Vec<String>,
+    /// Run on a PTY with a live terminal in the UI (needs `run_interactive`).
+    pub interactive: bool,
     /// Templated absolute globs copied into the artifacts at exit.
     pub collect: Vec<Vec<Part>>,
     pub schedules: Vec<Schedule>,
@@ -617,9 +619,6 @@ fn compile(
         .and_then(|s| e.take(units::parse_size(s).map_err(|m| format!("max_output: {m}"))));
 
     // Not-yet-implemented features fail loudly rather than being silently ignored.
-    if def.interactive {
-        e.push("interactive (PTY) mode is not implemented yet");
-    }
     for pat in &def.artifacts {
         e.take(crate::glob::validate(pat));
     }
@@ -703,6 +702,7 @@ fn compile(
         max_output,
         retention: def.retention,
         artifacts: def.artifacts,
+        interactive: def.interactive,
         collect,
         schedules,
         notify: def.notify.clone(),

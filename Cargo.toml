@@ -52,6 +52,8 @@ webpki-roots = "1"
 ring = "0.17"
 # RustCrypto: SHA-256 for HMAC-signed webhooks (shares digest/block-buffer with blake2).
 sha2 = { version = "0.11", default-features = false }
+# RustCrypto: SHA-1 for the WebSocket handshake (RFC 6455 requires it; not used for security).
+sha1 = { version = "0.11", default-features = false }
 # hyperium: HTTP/1.1 client half of the hyper we already ship for the server.
 hyper = { version = "1", default-features = false, features = ["client", "http1"] }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }

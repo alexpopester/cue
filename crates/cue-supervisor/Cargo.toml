@@ -9,7 +9,7 @@ publish = false
 
 [dependencies]
 cue-core.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["fs", "pty", "termios"] }
 serde.workspace = true
 serde_json.workspace = true
 

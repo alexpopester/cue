@@ -46,6 +46,20 @@ pub struct SupervisorSpec {
     pub max_output: Option<u64>,
     /// Secret values to mask in output before it reaches disk.
     pub mask: Vec<String>,
+    /// Interactive runs: run the script on a PTY of this size (DESIGN §7).
+    #[serde(default)]
+    pub pty: Option<PtySize>,
+    /// Prefix that makes the PTY the script's controlling terminal, e.g.
+    /// `["/usr/bin/cue", "pty-exec", "--"]`. Empty: run the command directly
+    /// (it still gets the PTY, but Ctrl-C and `/dev/tty` won't work).
+    #[serde(default)]
+    pub pty_exec: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PtySize {
+    pub cols: u16,
+    pub rows: u16,
 }
 
 /// Written last and atomically by the supervisor: the commit point of a run.
@@ -62,12 +76,21 @@ pub struct ExitInfo {
 }
 
 /// Control socket commands (one JSON object per line).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Control {
     Stop,
     Kill,
     Status,
+    /// Keystrokes for an interactive run.
+    Input {
+        data: String,
+    },
+    /// New terminal size for an interactive run.
+    Resize {
+        cols: u16,
+        rows: u16,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

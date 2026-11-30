@@ -243,6 +243,19 @@ impl Runner {
             stop_grace_ms: script.stop_grace.as_millis() as u64,
             max_output: script.max_output,
             mask: launch.mask,
+            pty: script
+                .interactive
+                .then_some(spec::PtySize { cols: 80, rows: 24 }),
+            // The `cue` binary makes the PTY the script's controlling terminal.
+            pty_exec: if script.interactive {
+                vec![
+                    self.supervisor_exe.to_string_lossy().into_owned(),
+                    "pty-exec".into(),
+                    "--".into(),
+                ]
+            } else {
+                Vec::new()
+            },
         };
         write_private(
             &dir.join(spec::SPEC),

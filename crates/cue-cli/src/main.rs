@@ -111,6 +111,8 @@ fn run() -> Result<ExitCode, String> {
             cue_supervisor::run(&dir, cue_supervisor::Options { detach: true })?;
             Ok(ExitCode::SUCCESS)
         }
+        // Internal: run argv with stdin (a PTY) as its controlling terminal.
+        "pty-exec" => pty_exec(&mut parser),
         "help" => {
             print!("{HELP}");
             Ok(ExitCode::SUCCESS)
@@ -157,4 +159,25 @@ fn validate(c: Common) -> Result<ExitCode, String> {
     } else {
         ExitCode::FAILURE
     })
+}
+
+/// `cue pty-exec -- argv...`: become a session leader, take stdin (the PTY
+/// slave the supervisor gave us) as the controlling terminal, then exec the
+/// script. This is what makes Ctrl-C, job control and /dev/tty work, without
+/// any `unsafe` pre-exec code in the supervisor.
+fn pty_exec(parser: &mut lexopt::Parser) -> Result<ExitCode, String> {
+    use std::os::unix::process::CommandExt;
+    let argv: Vec<std::ffi::OsString> = parser
+        .raw_args()
+        .map_err(|e| e.to_string())?
+        .skip_while(|a| a == "--")
+        .collect();
+    let Some((program, args)) = argv.split_first() else {
+        return Err("pty-exec: no command".into());
+    };
+    rustix::process::setsid().map_err(|e| format!("pty-exec: setsid: {e}"))?;
+    rustix::process::ioctl_tiocsctty(std::io::stdin())
+        .map_err(|e| format!("pty-exec: set controlling terminal: {e}"))?;
+    let err = std::process::Command::new(program).args(args).exec();
+    Err(format!("pty-exec: {}: {err}", program.to_string_lossy()))
 }
