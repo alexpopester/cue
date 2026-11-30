@@ -582,3 +582,52 @@ fn notifications_are_signed_filtered_and_retried() {
     assert_eq!(ops["attempts"], 2);
     let _ = std::fs::remove_file(&secret_file);
 }
+
+// --- collect -------------------------------------------------------------------
+
+#[test]
+fn collect_copies_files_from_allowed_roots() {
+    let base =
+        std::env::temp_dir().join(format!("cue-collect-e2e-{}", cue_core::ids::RunId::new()));
+    let (root, outside) = (base.join("root"), base.join("outside"));
+    std::fs::create_dir_all(root.join("out")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let script = format!(
+        r#"
+name = "Collector"
+collect = ["{root}/out/{{name}}-*.txt", "{outside}/*.txt"]
+command = ["sh", "-c", 'echo one > "$0/out/$2-1.txt"; echo two > "$0/out/$2-2.txt"; echo nope > "$1/leak.txt"', "{root}", "{outside}", "{{name}}"]
+[[params]]
+name = "name"
+type = "text"
+"#,
+        root = root.display(),
+        outside = outside.display()
+    );
+    let env = Env::with(
+        &[("collector", &script)],
+        &format!("allowed_collect_roots = [\"{}\"]\n", root.display()),
+        "",
+    );
+    let id = env.start_run("collector", json!({"name": "rep"}));
+    env.wait_done(&id);
+    assert_eq!(env.run(&id)["state"], "succeeded");
+    let arts = env.get(&format!("/api/v1/runs/{id}/artifacts")).json();
+    let paths: Vec<&str> = arts["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, vec!["_cue_collect.log", "rep-1.txt", "rep-2.txt"]);
+    assert_eq!(
+        env.get(&format!("/api/v1/runs/{id}/artifacts/rep-2.txt"))
+            .body,
+        "two\n"
+    );
+    let log = env
+        .get(&format!("/api/v1/runs/{id}/artifacts/_cue_collect.log"))
+        .body;
+    assert!(log.contains("outside allowed_collect_roots"), "{log}");
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -317,6 +317,8 @@ pub struct Launch {
     pub display_params: serde_json::Value,
     pub params_json: serde_json::Value,
     pub concurrency_key: Option<String>,
+    /// Rendered `collect` globs (absolute; checked against the roots at exit).
+    pub collect: Vec<String>,
 }
 
 pub fn render_launch(script: &Script, values: &BTreeMap<String, Value>) -> Result<Launch, String> {
@@ -345,6 +347,11 @@ pub fn render_launch(script: &Script, values: &BTreeMap<String, Value>) -> Resul
         .map(|k| template::render_string(k, &rv))
         .transpose()?;
     Ok(Launch {
+        collect: script
+            .collect
+            .iter()
+            .map(|c| template::render_string(c, &rv))
+            .collect::<Result<_, _>>()?,
         argv,
         display_argv,
         env,

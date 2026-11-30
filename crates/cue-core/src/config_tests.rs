@@ -457,10 +457,6 @@ fn artifacts_declared_and_collect_not_yet() {
         vec!["*.pdf", "out/report.txt"]
     );
     assert_error(
-        "name = \"x\"\ncommand = [\"true\"]\ncollect = [\"/tmp/x\"]\n",
-        "collect is not implemented",
-    );
-    assert_error(
         "name = \"x\"\ncommand = [\"true\"]\nartifacts = [\"*/x.txt\"]\n",
         "last path segment",
     );
@@ -587,4 +583,27 @@ tags = ["prod"]
         "name = \"x\"\ncommand = [\"true\"]\n[[notify]]\non = [\"boom\"]\nchannel = \"c\"\n",
         "boom",
     );
+}
+
+#[test]
+fn collect_patterns() {
+    let d = TempDir::new();
+    d.script(
+        "r.toml",
+        "name = \"R\"\ncommand = [\"echo\", \"{env}\"]\ncollect = [\"/srv/reports/{env}/*.pdf\", \"/tmp/out.txt\"]\n[[params]]\nname = \"env\"\ntype = \"text\"\n",
+    );
+    let loaded = load_scripts(&d.0);
+    assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+    assert_eq!(loaded.scripts["r"].collect.len(), 2);
+
+    // `collect` must come before the [[params]] tables in TOML.
+    let with = |c: &str| {
+        format!(
+            "name = \"x\"\ncommand = [\"true\"]\ncollect = [\"{c}\"]\n[[params]]\nname = \"p\"\ntype = \"text\"\n[[params]]\nname = \"tok\"\ntype = \"secret\"\n"
+        )
+    };
+    assert_error(&with("reports/*.pdf"), "absolute");
+    assert_error(&with("/srv/*/x.pdf"), "last path segment");
+    assert_error(&with("/srv/{nope}.pdf"), "unknown parameter");
+    assert_error(&with("/srv/{tok}.pdf"), "secret");
 }
