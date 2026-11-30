@@ -4,9 +4,11 @@
 pub mod api;
 mod api_auth;
 mod api_ops;
+mod api_term;
 pub mod artifacts;
 pub mod auth;
 pub mod collect;
+pub mod encoding;
 pub mod httpc;
 pub mod log;
 pub mod metrics;
@@ -20,6 +22,7 @@ pub mod schedules;
 pub mod secret;
 pub mod store;
 mod web;
+pub mod ws;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};

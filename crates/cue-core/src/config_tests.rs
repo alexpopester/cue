@@ -633,3 +633,15 @@ fn subscription_url_prefixes() {
     .unwrap();
     assert!(ServerConfig::load(&d.0).unwrap_err().contains("end with /"));
 }
+
+#[test]
+fn interactive_scripts() {
+    let d = TempDir::new();
+    d.script(
+        "i.toml",
+        "name = \"I\"\ncommand = [\"bash\"]\ninteractive = true\n",
+    );
+    let loaded = load_scripts(&d.0);
+    assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+    assert!(loaded.scripts["i"].interactive);
+}

@@ -421,7 +421,7 @@ fn is_public(path: &str) -> bool {
     )
 }
 
-fn host_of(origin: &str) -> &str {
+pub(crate) fn host_of(origin: &str) -> &str {
     let rest = origin.split_once("://").map(|(_, r)| r).unwrap_or(origin);
     rest.split('/').next().unwrap_or(rest)
 }

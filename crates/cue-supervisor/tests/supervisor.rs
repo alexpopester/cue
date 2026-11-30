@@ -26,6 +26,8 @@ fn spec_for(script: &str) -> SupervisorSpec {
         stop_grace_ms: 2_000,
         max_output: None,
         mask: vec![],
+        pty: None,
+        pty_exec: vec![],
     }
 }
 
@@ -60,6 +62,11 @@ fn text(dir: &Path, stream: Stream) -> String {
 }
 
 fn control(dir: &Path, cmd: &str) -> String {
+    control_raw(dir, &format!("{{\"cmd\":\"{cmd}\"}}"))
+}
+
+/// Send one JSON control line verbatim.
+fn control_raw(dir: &Path, json: &str) -> String {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut s = loop {
         match UnixStream::connect(dir.join(spec::SOCK)) {
@@ -68,7 +75,7 @@ fn control(dir: &Path, cmd: &str) -> String {
             Err(e) => panic!("control socket never appeared: {e}"),
         }
     };
-    writeln!(s, "{{\"cmd\":\"{cmd}\"}}").unwrap();
+    writeln!(s, "{json}").unwrap();
     let mut line = String::new();
     BufReader::new(s).read_line(&mut line).unwrap();
     line
@@ -269,4 +276,82 @@ fn startup_failures_are_recorded_not_silent() {
     assert_eq!(exit.state, RunState::Failed);
     assert!(exit.error.unwrap().contains("parse spec"));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// --- interactive (PTY) -----------------------------------------------------------
+
+fn pty_spec(script: &str) -> SupervisorSpec {
+    SupervisorSpec {
+        pty: Some(spec::PtySize {
+            cols: 100,
+            rows: 30,
+        }),
+        ..spec_for(script)
+    }
+}
+
+/// Run in the background so the test can talk to the control socket.
+fn supervise_bg(spec: SupervisorSpec) -> (RunDir, std::thread::JoinHandle<ExitInfo>) {
+    let dir = prepare(&spec);
+    let path = dir.0.clone();
+    let h = std::thread::spawn(move || run(&path, Options { detach: false }).unwrap());
+    (dir, h)
+}
+
+fn wait_for_output(dir: &Path, needle: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !text(dir, Stream::Pty).contains(needle) {
+        assert!(
+            Instant::now() < deadline,
+            "never saw {needle:?}; got {:?}",
+            text(dir, Stream::Pty)
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn pty_runs_see_a_terminal_of_the_requested_size() {
+    let (dir, info) = supervise(pty_spec("[ -t 0 ] && [ -t 1 ] && echo is-a-tty; stty size"));
+    assert_eq!(info.state, RunState::Succeeded, "{:?}", output(&dir.0));
+    let out = text(&dir.0, Stream::Pty);
+    assert!(out.contains("is-a-tty"), "{out:?}");
+    assert!(out.contains("30 100"), "{out:?}");
+    assert!(
+        text(&dir.0, Stream::Stdout).is_empty(),
+        "PTY output is its own stream"
+    );
+}
+
+#[test]
+fn pty_input_and_resize() {
+    let (dir, h) = supervise_bg(pty_spec(
+        "printf 'name? '; read name; echo \"hello, $name\"; read _; stty size",
+    ));
+    wait_for_output(&dir.0, "name? ");
+    let r = control_raw(&dir.0, r#"{"cmd":"input","data":"cue\n"}"#);
+    assert!(r.contains("\"ok\":true"), "{r}");
+    wait_for_output(&dir.0, "hello, cue");
+    assert!(
+        control_raw(&dir.0, r#"{"cmd":"resize","cols":120,"rows":40}"#).contains("\"ok\":true")
+    );
+    control_raw(&dir.0, r#"{"cmd":"input","data":"\n"}"#);
+    let info = h.join().unwrap();
+    assert_eq!(info.state, RunState::Succeeded);
+    assert!(
+        text(&dir.0, Stream::Pty).contains("40 120"),
+        "{:?}",
+        text(&dir.0, Stream::Pty)
+    );
+}
+
+#[test]
+fn input_is_refused_without_a_pty() {
+    let (dir, h) = supervise_bg(spec_for("sleep 1"));
+    let r = control_raw(&dir.0, r#"{"cmd":"input","data":"x"}"#);
+    assert!(
+        r.contains("\"ok\":false") && r.contains("not interactive"),
+        "{r}"
+    );
+    h.join().unwrap();
 }

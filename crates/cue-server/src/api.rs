@@ -48,6 +48,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/admin/config", get(config_status))
         .merge(crate::api_auth::routes())
         .merge(crate::api_ops::routes())
+        .merge(crate::api_term::routes())
         .fallback(|| async { problem(StatusCode::NOT_FOUND, "Not found", "no such API route") })
 }
 
@@ -201,6 +202,7 @@ fn script_detail(s: &Script) -> J {
             json!(s.timeout.map(|d| d.as_millis() as u64)),
         );
         m.insert("max_concurrent".into(), json!(s.max_concurrent));
+        m.insert("interactive".into(), json!(s.interactive));
         m.insert("params".into(), json!(params));
     }
     v
@@ -263,6 +265,12 @@ fn run_view_for(st: &AppState, id: &Identity, r: &RunRow) -> J {
     let mut v = run_view(r);
     if let J::Object(m) = &mut v {
         m.insert("can_stop".into(), json!(can_stop_run(st, id, r)));
+        let interactive = st
+            .loaded()
+            .scripts
+            .get(&r.script_id)
+            .is_some_and(|s| s.interactive);
+        m.insert("interactive".into(), json!(interactive));
     }
     v
 }

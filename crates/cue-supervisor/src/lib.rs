@@ -184,17 +184,46 @@ fn run_inner(run_dir: &Path, opts: Options) -> Result<ExitInfo, String> {
         Ok(info)
     };
 
-    let mut cmd = Command::new(&spec.argv[0]);
-    cmd.args(&spec.argv[1..])
-        .envs(&spec.env)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
+    // Interactive runs get a PTY; the script's stdio is its slave side.
+    let pty = match spec.pty {
+        Some(size) => Some(open_pty(size).map_err(|e| format!("open pty: {e}"))?),
+        None => None,
+    };
+    // With `pty_exec`, a helper makes the PTY the script's controlling
+    // terminal (setsid + TIOCSCTTY) and then execs it; it becomes its own
+    // session and process group, so no process_group(0) here.
+    let (program, args): (&String, Vec<&String>) = match (&pty, spec.pty_exec.split_first()) {
+        (Some(_), Some((helper, rest))) => (helper, rest.iter().chain(&spec.argv).collect()),
+        _ => (&spec.argv[0], spec.argv[1..].iter().collect()),
+    };
+    let mut cmd = Command::new(program);
+    cmd.args(args).envs(&spec.env);
+    match &pty {
+        Some((_, slave)) => {
+            let io = |f: &File| f.try_clone().map(Stdio::from);
+            cmd.stdin(io(slave).map_err(|e| e.to_string())?)
+                .stdout(io(slave).map_err(|e| e.to_string())?)
+                .stderr(io(slave).map_err(|e| e.to_string())?)
+                .env("TERM", "xterm-256color");
+            if spec.pty_exec.is_empty() {
+                cmd.process_group(0);
+            }
+        }
+        None => {
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .process_group(0);
+        }
+    }
     if let Some(cwd) = &spec.cwd {
         cmd.current_dir(cwd);
     }
-    let mut child = match cmd.spawn() {
+    let spawned = cmd.spawn();
+    // Close our copies of the slave side, or the master never sees EOF.
+    drop(cmd);
+    let master = pty.map(|(m, _slave)| m);
+    let mut child = match spawned {
         Ok(c) => c,
         Err(e) => {
             let msg = format!("failed to start {:?}: {e}", spec.argv[0]);
@@ -215,22 +244,31 @@ fn run_inner(run_dir: &Path, opts: Options) -> Result<ExitInfo, String> {
     };
     let pgid = Pid::from_raw(child.id() as i32).ok_or("invalid child pid")?;
 
-    for (stream, pipe) in [
-        (
-            Stream::Stdout,
-            child
-                .stdout
-                .take()
-                .map(|p| Box::new(p) as Box<dyn Read + Send>),
-        ),
-        (
-            Stream::Stderr,
-            child
-                .stderr
-                .take()
-                .map(|p| Box::new(p) as Box<dyn Read + Send>),
-        ),
-    ] {
+    let readers: Vec<(Stream, Option<Box<dyn Read + Send>>)> = match &master {
+        // Reading the master returns EIO once every slave fd is closed: EOF.
+        Some(m) => vec![(
+            Stream::Pty,
+            Some(Box::new(m.try_clone().map_err(|e| e.to_string())?) as Box<dyn Read + Send>),
+        )],
+        None => vec![
+            (
+                Stream::Stdout,
+                child
+                    .stdout
+                    .take()
+                    .map(|p| Box::new(p) as Box<dyn Read + Send>),
+            ),
+            (
+                Stream::Stderr,
+                child
+                    .stderr
+                    .take()
+                    .map(|p| Box::new(p) as Box<dyn Read + Send>),
+            ),
+        ],
+    };
+    let expected_eofs = readers.len();
+    for (stream, pipe) in readers {
         let (tx, mut pipe) = (tx.clone(), pipe.expect("piped"));
         std::thread::spawn(move || {
             let mut buf = vec![0u8; 16 * 1024];
@@ -272,7 +310,9 @@ fn run_inner(run_dir: &Path, opts: Options) -> Result<ExitInfo, String> {
     };
 
     loop {
-        if status.is_some() && (eofs == 2 || drain_deadline.is_some_and(|d| Instant::now() >= d)) {
+        if status.is_some()
+            && (eofs == expected_eofs || drain_deadline.is_some_and(|d| Instant::now() >= d))
+        {
             break;
         }
         match rx.recv_timeout(Duration::from_millis(25)) {
@@ -289,8 +329,35 @@ fn run_inner(run_dir: &Path, opts: Options) -> Result<ExitInfo, String> {
                 drain_deadline = Some(Instant::now() + Duration::from_secs(2));
             }
             Ok(Event::Ctl(cmd, reply)) => {
+                let mut refused: Option<String> = None;
                 match cmd {
                     Control::Status => {}
+                    Control::Input { data } => match &master {
+                        Some(m) => {
+                            let mut w: &File = m;
+                            if let Err(e) = w.write_all(data.as_bytes()) {
+                                refused = Some(format!("write to terminal: {e}"));
+                            }
+                        }
+                        None => refused = Some("not interactive".into()),
+                    },
+                    Control::Resize { cols, rows } => match &master {
+                        Some(m) => {
+                            let size = rustix::termios::Winsize {
+                                ws_row: rows.clamp(1, 1000),
+                                ws_col: cols.clamp(1, 1000),
+                                ws_xpixel: 0,
+                                ws_ypixel: 0,
+                            };
+                            let _ = rustix::termios::tcsetwinsize(m, size);
+                            // With a controlling terminal the kernel sends
+                            // SIGWINCH itself; without one, do it for it.
+                            if spec.pty_exec.is_empty() {
+                                signal(Signal::WINCH);
+                            }
+                        }
+                        None => refused = Some("not interactive".into()),
+                    },
                     Control::Stop if ending == Ending::None => {
                         ending = Ending::Stop;
                         out.system("stop requested; sending SIGTERM");
@@ -309,7 +376,13 @@ fn run_inner(run_dir: &Path, opts: Options) -> Result<ExitInfo, String> {
                 } else {
                     "running"
                 };
-                let _ = reply.send(format!("{{\"ok\":true,\"state\":\"{state}\"}}\n"));
+                let _ = reply.send(match refused {
+                    Some(why) => format!(
+                        "{{\"ok\":false,\"error\":{}}}\n",
+                        serde_json::Value::String(why)
+                    ),
+                    None => format!("{{\"ok\":true,\"state\":\"{state}\"}}\n"),
+                });
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
@@ -332,9 +405,14 @@ fn run_inner(run_dir: &Path, opts: Options) -> Result<ExitInfo, String> {
         }
     }
 
-    for (i, stream) in [Stream::Stdout, Stream::Stderr].into_iter().enumerate() {
+    let flushed: &[Stream] = if master.is_some() {
+        &[Stream::Pty]
+    } else {
+        &[Stream::Stdout, Stream::Stderr]
+    };
+    for (i, stream) in flushed.iter().enumerate() {
         let rest = maskers[i].flush();
-        out.write(stream, &rest);
+        out.write(*stream, &rest);
     }
 
     let (exit_code, sig, error) = match status {
@@ -384,7 +462,8 @@ fn control_loop(listener: UnixListener, tx: Sender<Event>, shutdown: Arc<AtomicB
 
 fn handle_conn(stream: UnixStream, tx: Sender<Event>) {
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    // No read timeout: terminal sessions keep one connection open while idle.
+    let _ = stream.set_read_timeout(None);
     let mut w = match stream.try_clone() {
         Ok(w) => w,
         Err(_) => return,
@@ -422,4 +501,29 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .and_then(|_| f.sync_all())
         .map_err(|e| e.to_string())?;
     fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+/// A new PTY pair of the given size: (master, slave). The slave is opened
+/// with O_NOCTTY so it never becomes the supervisor's own terminal.
+fn open_pty(size: spec::PtySize) -> std::io::Result<(File, File)> {
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)?;
+    grantpt(&master)?;
+    unlockpt(&master)?;
+    rustix::termios::tcsetwinsize(
+        &master,
+        rustix::termios::Winsize {
+            ws_row: size.rows.clamp(1, 1000),
+            ws_col: size.cols.clamp(1, 1000),
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        },
+    )?;
+    let name = ptsname(&master, Vec::new())?;
+    let slave = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(rustix::fs::OFlags::NOCTTY.bits() as i32)
+        .open(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(name.as_bytes()))?;
+    Ok((File::from(master), slave))
 }

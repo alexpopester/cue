@@ -26,6 +26,7 @@ hyper-util.workspace = true
 http-body-util.workspace = true
 # RustCrypto: SHA-256 for HMAC-signed webhooks (shares `digest` with argon2).
 sha2.workspace = true
+sha1.workspace = true
 
 # HTTPS for outbound requests (`--features tls`, implied by `oidc`).
 rustls = { workspace = true, optional = true }

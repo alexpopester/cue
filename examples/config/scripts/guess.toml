@@ -1,0 +1,24 @@
+# An interactive run (DESIGN §7): the script gets a real terminal, and the
+# run page shows it live so you can type. Needs `run_interactive`.
+name = "Guess the number (demo)"
+description = "An interactive script: type your guesses in the terminal."
+group = "Demo"
+tags = ["demo"]
+interactive = true
+timeout = "10m"
+command = ["sh", "-c", '''
+n=$(( $(date +%s) % 100 + 1 ))
+tries=0
+printf "\033[1mI picked a number from 1 to 100.\033[0m Ctrl-C gives up.\n"
+while :; do
+  printf "guess> "
+  read g || exit 1
+  tries=$((tries + 1))
+  case "$g" in
+    ''|*[!0-9]*) echo "a number, please" ;;
+    *) if [ "$g" -lt "$n" ]; then echo higher
+       elif [ "$g" -gt "$n" ]; then echo lower
+       else printf "\033[32mgot it in %s tries!\033[0m\n" "$tries"; exit 0; fi ;;
+  esac
+done
+''']

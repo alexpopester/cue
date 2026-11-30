@@ -12,6 +12,7 @@ use serde_json::Value;
 
 pub mod idp;
 pub mod receiver;
+pub mod wsclient;
 
 pub struct Env {
     pub root: PathBuf,
