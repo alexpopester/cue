@@ -81,7 +81,12 @@ Check config in CI with `cue validate --config <dir>` (exit code 1 on errors, `-
 ```sh
 curl -X POST localhost:7070/api/v1/runs -d '{"script":"deploy","params":{"env":"staging"}}'
 curl -N -H 'Accept: text/event-stream' localhost:7070/api/v1/runs/<id>/output   # live, resumable
+curl -X POST localhost:7070/api/v1/runs/<id>/retry                             # same parameters again
+curl 'localhost:7070/api/v1/runs?trigger=schedule&result=error&since=2026-11-01' # history filters
 ```
+
+Send `Idempotency-Key: <unique id>` with `POST /runs` to make retries safe: repeating the request (after a timeout,
+say) returns the run the first one created instead of starting another.
 
 ## Authentication
 
@@ -225,6 +230,11 @@ url_prefixes = ["https://ntfy.sh/", "https://hooks.slack.com/"]   # default: ["h
   - Scripts can override the run limits with `retention = { keep_runs = 50 }`.
   - Cleanup runs hourly. The Admin page shows disk usage and has a "Clean up now" button.
 - **Metrics:** Prometheus metrics at `/metrics`, off by default. Turn them on with `[metrics] enabled = true`, plus `token_file` to require a bearer token.
+- **Health:** `/healthz` says the process is up. `/readyz` checks that the database takes writes, the runs directory is
+  writable and the config has loaded, and answers 503 naming the failed check (point load balancers and Kubernetes
+  readiness probes at it).
+- **Logs:** plain text on stderr by default. `--log-format json` (or `CUE_LOG_FORMAT=json`) prints one JSON object per
+  line for log shippers.
 
 ## Docker
 

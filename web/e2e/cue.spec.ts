@@ -105,3 +105,20 @@ test('upload a file for a run', async ({ page }) => {
 	await expect(page.getByRole('log')).toContainText('3 lines in my_data.csv');
 	await expect(page.getByText('data=my_data.csv')).toBeVisible();
 });
+
+test('retry a run and find it by trigger', async ({ page }) => {
+	await login(page, 'alice', 'alice-pass-1234');
+	await page.getByRole('link', { name: /Greet/ }).click();
+	await page.getByLabel(/Who/).fill('again');
+	await page.getByRole('button', { name: 'Run', exact: true }).click();
+	await expect(page.locator('.badge').first()).toHaveText(/succeeded/i);
+	const first = page.url();
+	await page.getByRole('button', { name: 'Retry' }).click();
+	await expect(page).not.toHaveURL(first);
+	await expect(page.getByRole('log')).toContainText('hello, again');
+	await expect(page.getByText(/retry of/)).toBeVisible();
+	await page.getByRole('link', { name: 'History' }).click();
+	await page.getByLabel('Trigger').selectOption('retry_of');
+	await expect(page).toHaveURL(/trigger=retry_of/);
+	await expect(page.locator('tbody tr')).toHaveCount(1);
+});

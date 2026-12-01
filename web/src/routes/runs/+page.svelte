@@ -16,7 +16,10 @@
 	const filters = $derived({
 		script: page.url.searchParams.get('script') ?? '',
 		state: page.url.searchParams.get('state') ?? '',
-		q: page.url.searchParams.get('q') ?? ''
+		q: page.url.searchParams.get('q') ?? '',
+		trigger: page.url.searchParams.get('trigger') ?? '',
+		result: page.url.searchParams.get('result') ?? '',
+		since: page.url.searchParams.get('since') ?? ''
 	});
 
 	async function load(reset: boolean) {
@@ -47,7 +50,7 @@
 			const r: Run = JSON.parse((ev as MessageEvent).data);
 			const i = runs.findIndex((x) => x.id === r.id);
 			if (i >= 0) runs[i] = r;
-			else if ((!filters.script || r.script_id === filters.script) && (!filters.state || r.state === filters.state) && !filters.q) runs.unshift(r);
+			else if ((!filters.script || r.script_id === filters.script) && (!filters.state || r.state === filters.state) && !filters.q && !filters.trigger && !filters.result && !filters.since) runs.unshift(r);
 		});
 		return () => {
 			clearInterval(t);
@@ -82,6 +85,18 @@
 		<option value="">Any state</option>
 		{#each STATES as s (s)}<option value={s}>{s.replace('_', ' ')}</option>{/each}
 	</select>
+	<select aria-label="Trigger" value={filters.trigger} onchange={(e) => setFilter('trigger', e.currentTarget.value)}>
+		<option value="">Any trigger</option>
+		<option value="manual">manual</option>
+		<option value="api">API</option>
+		<option value="schedule">schedule</option>
+		<option value="retry_of">retry</option>
+	</select>
+	<select aria-label="Result" value={filters.result} onchange={(e) => setFilter('result', e.currentTarget.value)}>
+		<option value="">Any result</option>
+		{#each ['ok', 'info', 'warning', 'error'] as s (s)}<option value={s}>{s}</option>{/each}
+	</select>
+	<input type="date" aria-label="Since" title="Created on or after (UTC)" value={filters.since} onchange={(e) => setFilter('since', e.currentTarget.value)} />
 	<input type="search" placeholder="Search script or user…" value={filters.q} oninput={(e) => onSearch(e.currentTarget.value)} aria-label="Search" />
 </div>
 

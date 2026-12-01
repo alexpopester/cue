@@ -28,7 +28,7 @@ use crate::AppState;
 use crate::auth::{Identity, can_stop_run, can_view_run};
 use crate::resolve::render_launch;
 use crate::runner::{StopError, SubmitError};
-use crate::store::{RunFilter, RunRow, Visibility};
+use crate::store::{Reservation, RunFilter, RunRow, Visibility};
 
 pub const OPENAPI: &str = include_str!("../../../docs/openapi.json");
 
@@ -43,6 +43,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/runs/{id}", get(get_run))
         .route("/runs/{id}/stop", post(stop_run))
         .route("/runs/{id}/kill", post(kill_run))
+        .route("/runs/{id}/retry", post(retry_run))
         .route("/runs/{id}/output", get(run_output))
         .route("/events", get(events))
         .route("/admin/config", get(config_status))
@@ -340,10 +341,84 @@ struct CreateRun {
 async fn create_run(
     State(st): State<Arc<AppState>>,
     Extension(id): Extension<Identity>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<Response> {
-    let req: CreateRun = parse_body(&body)?;
-    let (script, perms) = visible_script(&st, &id, &req.script)?;
+    let Some(raw) = headers.get("idempotency-key") else {
+        let row = submit_run(&st, &id, &body).await?;
+        return Ok(json_resp(StatusCode::CREATED, run_view_for(&st, &id, &row)));
+    };
+    // Idempotency-Key: a retried request gets the run the first one created.
+    let key = raw
+        .to_str()
+        .ok()
+        .filter(|k| {
+            !k.is_empty() && k.len() <= 255 && k.bytes().all(|b| (0x21..=0x7e).contains(&b))
+        })
+        .ok_or_else(|| {
+            ApiError::from(problem(
+                StatusCode::BAD_REQUEST,
+                "Invalid Idempotency-Key",
+                "use 1-255 printable ASCII characters, e.g. a UUID",
+            ))
+        })?;
+    // Compare requests by content, not formatting.
+    let canonical = serde_json::from_slice::<J>(&body)
+        .map(|v| v.to_string())
+        .unwrap_or_else(|_| String::from_utf8_lossy(&body).into_owned());
+    let hash = crate::secret::hmac_sha256_hex(b"cue-idempotency", canonical.as_bytes());
+    match st
+        .store
+        .reserve_idempotency(&id.user, key, &hash)
+        .map_err(internal)?
+    {
+        Reservation::New => match submit_run(&st, &id, &body).await {
+            Ok(row) => {
+                st.store
+                    .complete_idempotency(&id.user, key, &row.id.to_string())
+                    .map_err(internal)?;
+                Ok(json_resp(StatusCode::CREATED, run_view_for(&st, &id, &row)))
+            }
+            Err(e) => {
+                let _ = st.store.release_idempotency(&id.user, key);
+                Err(e)
+            }
+        },
+        Reservation::Done(run_id) => {
+            let row = visible_run(&st, &id, &run_id)?;
+            let mut resp = json_resp(StatusCode::OK, run_view_for(&st, &id, &row));
+            resp.headers_mut().insert(
+                "idempotent-replayed",
+                axum::http::HeaderValue::from_static("true"),
+            );
+            Ok(resp)
+        }
+        Reservation::InProgress => Err(ApiError::from(problem(
+            StatusCode::CONFLICT,
+            "Request in progress",
+            "a request with this Idempotency-Key is still being processed",
+        ))),
+        Reservation::Mismatch => Err(ApiError::from(problem(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Idempotency-Key reused",
+            "this Idempotency-Key was already used for a different request",
+        ))),
+    }
+}
+
+/// Validate and start a run from a `POST /runs` body.
+async fn submit_run(st: &Arc<AppState>, id: &Identity, body: &Bytes) -> ApiResult<RunRow> {
+    start_run(st, id, parse_body(body)?, None).await
+}
+
+/// Resolve, validate and start a run (`trigger` defaults to manual/api).
+async fn start_run(
+    st: &Arc<AppState>,
+    id: &Identity,
+    req: CreateRun,
+    trigger: Option<String>,
+) -> ApiResult<RunRow> {
+    let (script, perms) = visible_script(st, id, &req.script)?;
     if !perms.has(Perm::Run) {
         return Err(forbidden("you may view this script but not run it"));
     }
@@ -379,17 +454,17 @@ async fn create_run(
     let mut values = res.values;
     let run_id = cue_core::ids::RunId::new();
     let run_dir = st.runner.runs_dir.join(run_id.to_string());
-    let claimed = crate::api_uploads::claim_inputs(&st, &id.user, &script, &mut values, &run_dir)
+    let claimed = crate::api_uploads::claim_inputs(st, &id.user, &script, &mut values, &run_dir)
         .map_err(|errors| {
-        ApiError::from(problem_with(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "Invalid parameters",
-            "one or more parameters are invalid",
-            Some(json!({ "errors": errors })),
-        ))
-    })?;
+            ApiError::from(problem_with(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Invalid parameters",
+                "one or more parameters are invalid",
+                Some(json!({ "errors": errors })),
+            ))
+        })?;
     let mut launch = render_launch(&script, &values).map_err(|e| {
-        claimed.restore(&st);
+        claimed.restore(st);
         ApiError::from(problem(
             StatusCode::UNPROCESSABLE_ENTITY,
             "Cannot build command",
@@ -403,24 +478,24 @@ async fn create_run(
     }
     launch.run_id = Some(run_id);
     launch.inputs = claimed.inputs(&st.data_dir);
-    let trigger = if id.is_token() { "api" } else { "manual" };
+    let trigger = trigger.unwrap_or_else(|| (if id.is_token() { "api" } else { "manual" }).into());
     match st
         .runner
-        .submit(&script, launch, &id.user, trigger, &loaded)
+        .submit(&script, launch, &id.user, &trigger, &loaded)
         .await
     {
         Ok(row) => {
             audit(
-                &st,
-                &id,
+                st,
+                id,
                 "run.create",
                 Some(&row.id.to_string()),
                 json!({"script": row.script_id}),
             );
-            Ok(json_resp(StatusCode::CREATED, run_view_for(&st, &id, &row)))
+            Ok(row)
         }
         Err(SubmitError::LimitReached(msg)) => {
-            claimed.restore(&st);
+            claimed.restore(st);
             Err(ApiError::from(problem(
                 StatusCode::CONFLICT,
                 "Concurrency limit reached",
@@ -431,11 +506,34 @@ async fn create_run(
     }
 }
 
+/// Trigger kinds `?trigger=` accepts (a full trigger like `schedule:user:3` works too).
+const TRIGGER_KINDS: [&str; 4] = ["manual", "api", "schedule", "retry_of"];
+
+/// A history time bound: ms since the epoch, or `2026-11-30`, `2026-11-30T14:00[:00][Z]` (UTC).
+fn parse_time(s: &str) -> Result<i64, String> {
+    if let Ok(ms) = s.parse::<i64>() {
+        return Ok(ms);
+    }
+    let t = s.trim_end_matches('Z');
+    let t = if t.len() == 10 {
+        format!("{t}T00:00")
+    } else {
+        t.to_string()
+    };
+    cue_core::cron::parse_at(&t)
+        .map(|secs| secs * 1000)
+        .map_err(|_| format!("{s:?} isn't a time: use ms since the epoch or a date like 2026-11-30 or 2026-11-30T14:00Z"))
+}
+
 #[derive(Deserialize, Default)]
 struct ListQuery {
     script: Option<String>,
     state: Option<String>,
     user: Option<String>,
+    trigger: Option<String>,
+    since: Option<String>,
+    until: Option<String>,
+    result: Option<String>,
     q: Option<String>,
     cursor: Option<String>,
     limit: Option<usize>,
@@ -466,6 +564,46 @@ async fn list_runs(
     Extension(id): Extension<Identity>,
     Query(q): Query<ListQuery>,
 ) -> ApiResult<Response> {
+    let bad = |m: String| {
+        ApiError::from(problem(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Invalid filter",
+            &m,
+        ))
+    };
+    if let Some(t) = q.trigger.as_deref().filter(|s| !s.is_empty())
+        && !TRIGGER_KINDS.contains(&t)
+        && !TRIGGER_KINDS
+            .iter()
+            .any(|k| t.starts_with(&format!("{k}:")))
+    {
+        return Err(bad(format!(
+            "unknown trigger {t:?} (use {})",
+            TRIGGER_KINDS.join(", ")
+        )));
+    }
+    if let Some(r) = q.result.as_deref().filter(|s| !s.is_empty())
+        && !cue_core::result::STATUSES.contains(&r)
+    {
+        return Err(bad(format!(
+            "unknown result status {r:?} (use {})",
+            cue_core::result::STATUSES.join(", ")
+        )));
+    }
+    let since = q
+        .since
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(parse_time)
+        .transpose()
+        .map_err(bad)?;
+    let until = q
+        .until
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(parse_time)
+        .transpose()
+        .map_err(bad)?;
     let state = match q.state.as_deref() {
         None | Some("") => None,
         Some(s) => Some(serde_json::from_value::<RunState>(json!(s)).map_err(|_| {
@@ -483,6 +621,10 @@ async fn list_runs(
             state,
             q: q.q.filter(|s| !s.is_empty()),
             user: q.user.filter(|s| !s.is_empty()),
+            trigger: q.trigger.filter(|s| !s.is_empty()),
+            since,
+            until,
+            result_status: q.result.filter(|s| !s.is_empty()),
             cursor: q.cursor.filter(|s| !s.is_empty()),
             limit: q.limit.unwrap_or(50),
             visible: visibility(&st, &id),
@@ -532,6 +674,41 @@ async fn stop_impl(
         ))),
         Err(StopError::Io(e)) => Err(internal(e)),
     }
+}
+
+/// Start a run again with the same parameters (checked again against the
+/// current config and permissions). Secrets and uploads aren't stored, so
+/// runs that had them have to be started from the form.
+async fn retry_run(
+    State(st): State<Arc<AppState>>,
+    Extension(id): Extension<Identity>,
+    Path(run_id): Path<String>,
+) -> ApiResult<Response> {
+    let row = visible_run(&st, &id, &run_id)?;
+    let (script, perms) = visible_script(&st, &id, &row.script_id)?;
+    if !perms.has(Perm::Run) {
+        return Err(forbidden("you may view this script but not run it"));
+    }
+    let params = row.params.as_object().cloned().unwrap_or_default();
+    for (k, v) in &params {
+        let kind = script.param(k).map(|p| p.kind.type_name());
+        if !v.is_null() && matches!(kind, Some("secret" | "file")) {
+            return Err(ApiError::from(problem(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Can't retry",
+                &format!(
+                    "this run had a {} parameter ({k}), which Cue doesn't keep; start it again from the form",
+                    kind.unwrap_or_default()
+                ),
+            )));
+        }
+    }
+    let req = CreateRun {
+        script: row.script_id.clone(),
+        params,
+    };
+    let new = start_run(&st, &id, req, Some(format!("retry_of:{}", row.id))).await?;
+    Ok(json_resp(StatusCode::CREATED, run_view_for(&st, &id, &new)))
 }
 
 async fn stop_run(
@@ -760,3 +937,7 @@ fn with_result(st: &AppState, mut v: J, id: RunId) -> J {
     }
     v
 }
+
+#[cfg(test)]
+#[path = "openapi_tests.rs"]
+mod openapi_tests;

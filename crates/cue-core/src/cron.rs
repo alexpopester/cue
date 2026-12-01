@@ -198,7 +198,8 @@ impl Cron {
     }
 }
 
-fn parse_at(s: &str) -> Result<i64, String> {
+/// `2026-12-01T09:00[:00]` (also with a space) as seconds of local civil time.
+pub fn parse_at(s: &str) -> Result<i64, String> {
     let err = || format!("at: expected a date and time like 2026-12-01T09:00, got {s:?}");
     let (date, time) = s.split_once(['T', ' ']).ok_or_else(err)?;
     let d: Vec<&str> = date.split('-').collect();

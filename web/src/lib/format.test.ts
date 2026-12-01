@@ -86,6 +86,7 @@ test('triggerLabel makes schedule triggers readable', async () => {
 	assert.equal(triggerLabel('api'), 'API');
 	assert.equal(triggerLabel('schedule:file:backup:nightly'), 'schedule: nightly');
 	assert.equal(triggerLabel('schedule:user:12'), 'schedule #12');
+	assert.equal(triggerLabel('retry_of:01M8QDRQB69FHWM0YWGR6G2YQ3'), 'retry of …G2YQ3');
 });
 
 test('previewKind picks a safe inline preview', async () => {

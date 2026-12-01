@@ -8,7 +8,7 @@ pub const MAX_RESULT_BYTES: usize = 64 * 1024;
 const MAX_TEXT: usize = 1000;
 const MAX_FIELDS: usize = 100;
 const MAX_LINKS: usize = 20;
-const STATUSES: [&str; 4] = ["ok", "warning", "error", "info"];
+pub const STATUSES: [&str; 4] = ["ok", "warning", "error", "info"];
 
 fn text(v: &Value, what: &str, max: usize) -> Result<String, String> {
     match v.as_str() {

@@ -332,7 +332,7 @@ using grants.
 ## Command line
 
 ```
-cue serve    [--config DIR] [--listen ADDR] [--debug]
+cue serve    [--config DIR] [--listen ADDR] [--log-format text|json] [--debug]
 cue validate [--config DIR] [--json]
 cue user add <name> [--display-name NAME]     # password from the terminal, or one line on stdin
 cue user passwd <name>
@@ -352,5 +352,6 @@ accepts `--config` and `-h`/`--help`.
 |---|---|
 | `CUE_CONFIG` | Default for `--config`. |
 | `CUE_LISTEN` | Default for `--listen`. |
+| `CUE_LOG_FORMAT` | Default for `--log-format`: `text`, or `json` for one `{"ts", "level", "msg"}` object per line. |
 | `CUE_ADMIN_USER`, `CUE_ADMIN_PASSWORD` | Docker image only: create this local admin on first start if there are no users. |
 | `CUE_WAIT_FOR_FILE` | Docker image only: wait for this file before starting (e.g. a secret written by another container). |

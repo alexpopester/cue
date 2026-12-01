@@ -144,6 +144,17 @@ CREATE TABLE uploads (
 );
 CREATE INDEX uploads_user ON uploads (user);
 "#,
+    r#"
+-- Idempotency-Key on POST /runs: one run per (owner, key) for 24 hours.
+CREATE TABLE idempotency (
+    owner        TEXT NOT NULL,
+    key          TEXT NOT NULL,
+    request_hash TEXT NOT NULL,
+    run_id       TEXT,
+    created_at   INTEGER NOT NULL,
+    PRIMARY KEY (owner, key)
+);
+"#,
 ];
 
 #[path = "store_schedules.rs"]
@@ -157,6 +168,10 @@ pub use subscriptions::*;
 #[path = "store_uploads.rs"]
 mod uploads;
 pub use uploads::*;
+
+#[path = "store_idempotency.rs"]
+mod idempotency;
+pub use idempotency::*;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RunRow {
@@ -190,6 +205,13 @@ pub struct RunFilter {
     pub q: Option<String>,
     /// Exact user.
     pub user: Option<String>,
+    /// Trigger, or its kind: `schedule` matches `schedule:…`.
+    pub trigger: Option<String>,
+    /// Created at or after / before (ms since the epoch).
+    pub since: Option<i64>,
+    pub until: Option<i64>,
+    /// The result card's `status`.
+    pub result_status: Option<String>,
     /// Restrict to what the caller may see; `None` means everything (admin).
     pub visible: Option<Visibility>,
     pub cursor: Option<String>,
@@ -273,6 +295,13 @@ impl Store {
 
     pub fn open_memory() -> Result<Self> {
         Self::init(Connection::open_in_memory()?)
+    }
+
+    /// Readiness: take the write lock and let go (proves the database
+    /// file and its journal are writable without changing anything).
+    pub fn check_writable(&self) -> Result<()> {
+        self.conn().execute_batch("BEGIN IMMEDIATE; ROLLBACK;")?;
+        Ok(())
     }
 
     fn init(conn: Connection) -> Result<Self> {
@@ -395,6 +424,25 @@ impl Store {
         if let Some(u) = &f.user {
             args.push(u.clone());
             sql += &format!(" AND user = ?{}", args.len());
+        }
+        if let Some(t) = &f.trigger {
+            args.push(t.clone());
+            sql += &format!(
+                " AND (trigger = ?{0} OR trigger LIKE ?{0} || ':%')",
+                args.len()
+            );
+        }
+        if let Some(t) = f.since {
+            args.push(t.to_string());
+            sql += &format!(" AND created_at >= CAST(?{} AS INTEGER)", args.len());
+        }
+        if let Some(t) = f.until {
+            args.push(t.to_string());
+            sql += &format!(" AND created_at < CAST(?{} AS INTEGER)", args.len());
+        }
+        if let Some(r) = &f.result_status {
+            args.push(r.clone());
+            sql += &format!(" AND json_extract(result, '$.status') = ?{}", args.len());
         }
         if let Some(v) = &f.visible {
             let list = |ids: &[String], args: &mut Vec<String>| -> String {

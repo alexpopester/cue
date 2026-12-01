@@ -204,6 +204,7 @@ export const api = {
 	run: (id: string) => req<Run>(`/runs/${id}`),
 	stop: (id: string) => post<Run>(`/runs/${id}/stop`, {}),
 	kill: (id: string) => post<Run>(`/runs/${id}/kill`, {}),
+	retry: (id: string) => post<Run>(`/runs/${id}/retry`, {}),
 	configStatus: () => req<ConfigStatus>('/admin/config'),
 	authInfo: () => req<AuthInfo>('/auth/info'),
 	me: () => req<Me>('/me'),
