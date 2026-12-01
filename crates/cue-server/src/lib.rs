@@ -115,6 +115,12 @@ impl AppState {
     /// One retention pass with the current config (DESIGN §11.4).
     pub fn prune_now(&self) -> Result<retention::PruneReport, store::DbError> {
         api_uploads::expire(self);
+        if let Err(e) = self
+            .store
+            .expire_idempotency(cue_core::now_ms() - 24 * 3600 * 1000)
+        {
+            warn!("expiring idempotency keys: {e}");
+        }
         let loaded = self.loaded();
         let overrides = |id: &str| {
             loaded
@@ -167,10 +173,62 @@ impl AppState {
     }
 }
 
+/// Ready to serve runs: the database takes writes, the runs dir is
+/// writable and the config has loaded. 503 names the failing check.
+async fn readyz(
+    axum::extract::State(st): axum::extract::State<Arc<AppState>>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let st2 = st.clone();
+    let (db, runs) = tokio::task::spawn_blocking(move || {
+        let db = st2.store.check_writable().map_err(|e| e.to_string());
+        let probe = st2
+            .runner
+            .runs_dir
+            .join(format!(".readyz-{}", std::process::id()));
+        let runs = std::fs::write(&probe, b"").map_err(|e| e.to_string());
+        let _ = std::fs::remove_file(&probe);
+        (db, runs)
+    })
+    .await
+    .unwrap_or_else(|e| (Err(e.to_string()), Err(e.to_string())));
+    let config: Result<(), String> = if *st.loaded_at.read().unwrap_or_else(|p| p.into_inner()) > 0
+    {
+        Ok(())
+    } else {
+        Err("not loaded yet".into())
+    };
+    let mut ready = true;
+    let mut checks = serde_json::Map::new();
+    for (name, r) in [("database", db), ("runs_dir", runs), ("config", config)] {
+        if let Err(e) = &r {
+            ready = false;
+            warn!("readyz: {name}: {e}");
+        }
+        // Unauthenticated endpoint: say what failed, not the details.
+        checks.insert(
+            name.into(),
+            (if r.is_ok() { "ok" } else { "failed" }).into(),
+        );
+    }
+    let status = if ready {
+        axum::http::StatusCode::OK
+    } else {
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    };
+    (
+        status,
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        serde_json::json!({"status": if ready { "ready" } else { "not_ready" }, "checks": checks})
+            .to_string(),
+    )
+        .into_response()
+}
+
 pub fn app(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
-        .route("/readyz", get(|| async { "ok" }))
+        .route("/readyz", get(readyz))
         .route("/metrics", get(api_ops::metrics))
         .route("/a/{token}", get(api_ops::signed_artifact))
         .nest(

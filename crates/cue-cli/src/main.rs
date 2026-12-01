@@ -12,7 +12,7 @@ const HELP: &str = "\
 cue — a web UI and API for your scripts
 
 USAGE:
-    cue serve    [--config DIR] [--listen ADDR] [--debug]
+    cue serve    [--config DIR] [--listen ADDR] [--log-format text|json] [--debug]
     cue validate [--config DIR] [--json]
     cue user  add|passwd|disable|enable|list ...   (see `cue user help`)
     cue token create|list|revoke ...              (see `cue token help`)
@@ -21,6 +21,8 @@ USAGE:
 OPTIONS:
     --config DIR    Config directory with server.toml and scripts/ [env: CUE_CONFIG, default: /etc/cue]
     --listen ADDR   Override server.toml `listen` (e.g. 127.0.0.1:7070) [env: CUE_LISTEN]
+    --log-format F  `text` (default) or `json`: one JSON object per line [env: CUE_LOG_FORMAT]
+    --debug         Log more
 ";
 
 fn main() -> ExitCode {
@@ -39,6 +41,7 @@ struct Common {
     json: bool,
     debug: bool,
     help: bool,
+    log_format: cue_server::log::Format,
 }
 
 fn parse_common(parser: &mut lexopt::Parser) -> Result<Common, String> {
@@ -51,7 +54,11 @@ fn parse_common(parser: &mut lexopt::Parser) -> Result<Common, String> {
         json: false,
         debug: false,
         help: false,
+        log_format: cue_server::log::Format::Text,
     };
+    if let Ok(f) = std::env::var("CUE_LOG_FORMAT") {
+        c.log_format = f.parse().map_err(|e| format!("CUE_LOG_FORMAT: {e}"))?;
+    }
     if let Ok(l) = std::env::var("CUE_LISTEN") {
         c.listen = Some(l.parse().map_err(|e| format!("CUE_LISTEN: {e}"))?);
     }
@@ -68,6 +75,14 @@ fn parse_common(parser: &mut lexopt::Parser) -> Result<Common, String> {
             }
             Long("json") => c.json = true,
             Long("debug") => c.debug = true,
+            Long("log-format") => {
+                let v: String = parser
+                    .value()
+                    .map_err(|e| e.to_string())?
+                    .string()
+                    .map_err(|e| e.to_string())?;
+                c.log_format = v.parse()?;
+            }
             Long("help") | lexopt::Arg::Short('h') => c.help = true,
             other => return Err(other.unexpected().to_string()),
         }
@@ -97,6 +112,7 @@ fn run() -> Result<ExitCode, String> {
                 return Ok(ExitCode::SUCCESS);
             }
             cue_server::log::set_debug(c.debug);
+            cue_server::log::set_format(c.log_format);
             let exe =
                 std::env::current_exe().map_err(|e| format!("cannot locate own binary: {e}"))?;
             let rt = tokio::runtime::Builder::new_multi_thread()

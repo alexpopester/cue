@@ -177,6 +177,47 @@
             "description": "substring of script name or user"
           },
           {
+            "name": "user",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "exact user"
+          },
+          {
+            "name": "trigger",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "manual, api, schedule or retry_of (matches e.g. schedule:…), or a full trigger"
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "created at or after: ms since the epoch, or 2026-11-30 / 2026-11-30T14:00Z (UTC)"
+          },
+          {
+            "name": "until",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "created before (exclusive); same formats as since"
+          },
+          {
+            "name": "result",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": ["ok", "info", "warning", "error"]
+            },
+            "description": "status of the run's result card"
+          },
+          {
             "name": "cursor",
             "in": "query",
             "schema": {
@@ -200,6 +241,17 @@
       },
       "post": {
         "summary": "Start a run",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "schema": {
+              "type": "string",
+              "maxLength": 255
+            },
+            "description": "Makes retries safe: repeating the request with the same key (per user, for 24 hours) returns the run the first request created, with status 200 and `Idempotent-Replayed: true`, instead of starting another. The same key with a different body is a 422; while the first request is still being processed, 409."
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -270,6 +322,30 @@
         }
       }
     },
+    "/runs/{id}/terminal": {
+      "get": {
+        "summary": "WebSocket for an interactive run. Server to client: the PTY output as binary frames, replayed from the start. Client to server: JSON text frames {\"type\":\"input\",\"data\":\"...\"} and {\"type\":\"resize\",\"cols\":N,\"rows\":N}. The Origin must match the Host; only the run's owner (with run_interactive) or an admin may connect.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/runId"
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": "Switching Protocols (WebSocket)"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
     "/runs/{id}/stop": {
       "post": {
         "summary": "Graceful stop (SIGTERM, then SIGKILL after stop_grace); cancels queued runs",
@@ -286,6 +362,40 @@
             "$ref": "#/components/responses/Problem"
           },
           "409": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/runs/{id}/retry": {
+      "post": {
+        "summary": "Start the run again with the same parameters, checked again against the current config and permissions. The new run's trigger is retry_of:<id>. Runs that had secret or file values can't be retried (Cue doesn't keep them): 422.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/runId"
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "The new run",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Run"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "422": {
             "$ref": "#/components/responses/Problem"
           }
         }

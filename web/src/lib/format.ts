@@ -104,6 +104,8 @@ export function triggerLabel(trigger: string): string {
 	if (file) return `schedule: ${file[1]}`;
 	const user = /^schedule:user:(\d+)$/.exec(trigger);
 	if (user) return `schedule #${user[1]}`;
+	const retry = /^retry_of:(.+)$/.exec(trigger);
+	if (retry) return `retry of …${retry[1].slice(-5)}`;
 	return trigger;
 }
 

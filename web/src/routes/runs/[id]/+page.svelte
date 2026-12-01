@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { page } from '$app/state';
+	import { goto } from '$app/navigation';
 	import { api, ApiError, shellQuote, type Run } from '$lib/api';
 	import { AnsiParser, type Segment } from '$lib/ansi';
 	import { duration, isActive, triggerLabel } from '$lib/format';
@@ -94,6 +95,17 @@
 		}
 	}
 
+	async function retry() {
+		if (!run) return;
+		actionError = '';
+		try {
+			const r = await api.retry(run.id);
+			await goto(`/runs/${r.id}`);
+		} catch (e) {
+			actionError = e instanceof ApiError ? e.detail || e.title : String(e);
+		}
+	}
+
 	const elapsed = $derived(run?.started_at ? (run.ended_at ?? now) - run.started_at : null);
 	const rerunHref = $derived.by(() => {
 		if (!run) return '#';
@@ -125,6 +137,7 @@
 			<button onclick={() => act('stop')}>{run.state === 'queued' ? 'Cancel' : 'Stop'}</button>
 			{#if run.state !== 'queued'}<button class="danger" onclick={() => act('kill')}>Kill</button>{/if}
 		{:else if !isActive(run.state)}
+			<button onclick={retry} title="Start it again now with the same parameters">Retry</button>
 			<a class="btn primary" href={rerunHref}>Run again</a>
 		{/if}
 	</div>

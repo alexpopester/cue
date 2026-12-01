@@ -451,3 +451,80 @@ fn every_command_has_help() {
     let (_, out, _) = env.cli(&["token", "help"], "");
     assert!(out.starts_with("USAGE:\n    cue user add"), "{out}");
 }
+
+#[test]
+fn readyz_checks_storage() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::new(&[("hello", HELLO)]);
+    let r = env.get("/readyz");
+    assert_eq!(r.status, 200, "{}", r.body);
+    let v = r.json();
+    assert_eq!(v["status"], "ready");
+    for check in ["database", "runs_dir", "config"] {
+        assert_eq!(v["checks"][check], "ok", "{v}");
+    }
+    // A runs dir Cue can't write to: runs would fail to start.
+    let runs = env.data_dir().join("runs");
+    std::fs::set_permissions(&runs, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let r = env.get("/readyz");
+    std::fs::set_permissions(&runs, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(r.status, 503, "{}", r.body);
+    let v = r.json();
+    assert_eq!(v["status"], "not_ready");
+    assert_ne!(v["checks"]["runs_dir"], "ok", "{v}");
+    assert_eq!(v["checks"]["database"], "ok", "{v}");
+    assert_eq!(env.get("/readyz").status, 200);
+}
+
+#[test]
+fn idempotency_key_makes_run_creation_retry_safe() {
+    let env = Env::new(&[("hello", HELLO)]);
+    let post = |key: &str, who: &str| {
+        let body = json!({"script": "hello", "params": {"who": who}}).to_string();
+        env.request(
+            "POST",
+            "/api/v1/runs",
+            Some(&body),
+            &[("Idempotency-Key", key)],
+        )
+    };
+    let first = post("deploy-123", "a");
+    assert_eq!(first.status, 201, "{}", first.body);
+    let id = first.json()["id"].as_str().unwrap().to_string();
+
+    // A retry (say, after a timeout) gets the same run back, not a new one.
+    let again = post("deploy-123", "a");
+    assert_eq!(again.status, 200, "{}", again.body);
+    assert_eq!(again.json()["id"], id.as_str());
+    assert_eq!(again.header("idempotent-replayed"), Some("true"));
+    env.wait_done(&id);
+    let runs = env.get("/api/v1/runs?script=hello").json();
+    assert_eq!(runs["items"].as_array().unwrap().len(), 1, "{runs}");
+
+    // The same key for a different request is a client bug.
+    let other = post("deploy-123", "b");
+    assert_eq!(other.status, 422, "{}", other.body);
+    assert!(other.body.contains("Idempotency-Key"), "{}", other.body);
+
+    // Other keys, or none, start new runs; silly keys are refused.
+    assert_eq!(post("deploy-124", "a").status, 201);
+    assert_eq!(post(&"k".repeat(300), "a").status, 400);
+    assert_eq!(post("", "a").status, 400);
+}
+
+#[test]
+fn json_log_format() {
+    let env = Env::new(&[]);
+    let (ok, _, err) = env.cli(&["serve", "--log-format", "xml"], "");
+    assert!(!ok);
+    assert!(err.contains("unknown log format"), "{err}");
+    // `validate` shares the option parser, so it rejects a bad env value too.
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_cue"))
+        .args(["validate", "--config"])
+        .arg(env.config_dir())
+        .env("CUE_LOG_FORMAT", "yaml")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("CUE_LOG_FORMAT"));
+}
