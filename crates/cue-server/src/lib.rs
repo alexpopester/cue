@@ -273,6 +273,11 @@ pub fn build_state(opts: &ServeOptions, cfg: &ServerConfig) -> Result<Arc<AppSta
     std::fs::create_dir_all(&runs_dir)
         .map_err(|e| format!("cannot create {}: {e}", runs_dir.display()))?;
     let store = Arc::new(open_private_store(&data_dir)?);
+    if rustix::process::geteuid().is_root() && cfg.runner.os_user.is_none() {
+        warn!(
+            "running as root without [runner] os_user: scripts without their own os_user run as root"
+        );
+    }
     let access = match AccessConfig::load(&opts.config_dir) {
         Ok(a) => a,
         Err(e) if cfg.auth.mode != AuthMode::None => return Err(e),
@@ -298,6 +303,8 @@ pub fn build_state(opts: &ServeOptions, cfg: &ServerConfig) -> Result<Arc<AppSta
     );
     runner.default_max_output = cfg.runner.max_output;
     runner.min_free_space = cfg.runner.min_free_space;
+    runner.default_max_artifacts = cfg.runner.max_artifacts;
+    runner.default_os_user = cfg.runner.os_user.clone();
     runner.collect_roots = cfg
         .allowed_collect_roots
         .iter()
@@ -322,7 +329,7 @@ pub fn build_state(opts: &ServeOptions, cfg: &ServerConfig) -> Result<Arc<AppSta
         loaded_at: RwLock::new(0),
         store,
         runner,
-        resolver: Resolver::new(),
+        resolver: Resolver::new().with_os_user(cfg.runner.os_user.clone()),
         auth: Auth::new(cfg.auth.clone(), cfg.public_url.as_deref(), access),
         #[cfg(feature = "oidc")]
         oidc,

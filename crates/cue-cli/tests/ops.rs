@@ -767,3 +767,108 @@ fn low_disk_space_refuses_new_runs() {
     assert!(storage["free_bytes"].as_u64().unwrap() > 0, "{storage}");
     assert_eq!(storage["low_disk"], true, "{storage}");
 }
+
+const BIG_ARTIFACT: &str = r#"
+name = "Big artifact"
+command = ["sh", "-c", "head -c 5000 /dev/zero > \"$RUN_ARTIFACTS_DIR/big.bin\"; echo done"]
+"#;
+
+#[test]
+fn artifacts_over_the_limit_fail_the_run() {
+    let env = Env::with(
+        &[("big", BIG_ARTIFACT)],
+        "runner.max_artifacts = \"1kb\"\n",
+        "",
+    );
+    let id = env.start_run("big", json!({}));
+    let run = env.wait_done(&id);
+    assert_eq!(run["state"], "failed", "{run}");
+    assert!(
+        run["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("max_artifacts"),
+        "{run}"
+    );
+    let arts = env.get(&format!("/api/v1/runs/{id}/artifacts")).json();
+    assert_eq!(arts["items"].as_array().unwrap().len(), 0, "{arts}");
+
+    // A script's own limit wins over the server default.
+    let env = Env::with(
+        &[("big", &format!("{BIG_ARTIFACT}max_artifacts = \"10kb\"\n"))],
+        "runner.max_artifacts = \"1kb\"\n",
+        "",
+    );
+    let id = env.start_run("big", json!({}));
+    assert_eq!(env.wait_done(&id)["state"], "succeeded");
+}
+
+fn my_uid() -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    let p = std::env::temp_dir().join(format!("cue-uid-{}", cue_core::ids::RunId::new()));
+    std::fs::write(&p, "").unwrap();
+    let uid = std::fs::metadata(&p).unwrap().uid();
+    let _ = std::fs::remove_file(&p);
+    uid
+}
+
+const WHOAMI: &str = r#"
+name = "Who am I"
+command = ["sh", "-c", "echo \"uid=$(id -u) home=$HOME\"; echo '{{\"summary\":\"hi\"}}' > \"$RUN_RESULT_JSON\"; echo x > \"$RUN_ARTIFACTS_DIR/a.txt\""]
+"#;
+
+#[test]
+fn os_user_runs_scripts_as_that_account() {
+    // Cue's own uid (no privileges needed): the account's environment applies.
+    let uid = my_uid();
+    let env = Env::with(
+        &[("who", &format!("{WHOAMI}os_user = \"{uid}\"\n"))],
+        "",
+        "",
+    );
+    let id = env.start_run("who", json!({}));
+    let run = env.wait_done(&id);
+    assert_eq!(run["state"], "succeeded", "{run}");
+    assert_eq!(run["result"]["summary"], "hi", "{run}");
+    assert!(env.output(&id).contains(&format!("uid={uid} ")));
+    let arts = env.get(&format!("/api/v1/runs/{id}/artifacts")).json();
+    assert_eq!(arts["items"].as_array().unwrap().len(), 1, "{arts}");
+}
+
+#[test]
+fn unknown_os_user_is_reported() {
+    let env = Env::with(
+        &[("who", &format!("{WHOAMI}os_user = \"no-such-user-cue\"\n"))],
+        "",
+        "",
+    );
+    let r = env.post("/api/v1/runs", json!({"script": "who"}));
+    assert_eq!(r.status, 500, "{}", r.body);
+    assert!(r.body.contains("no such user"), "{}", r.body);
+}
+
+#[test]
+fn os_user_without_privileges_fails_the_run_with_a_hint() {
+    let uid = my_uid();
+    if uid == 0 {
+        return; // root can switch users; the Docker test covers that.
+    }
+    let other = if uid == 65534 { 65533 } else { 65534 };
+    let env = Env::with(
+        &[("who", WHOAMI)],
+        &format!("runner.os_user = \"{other}:{other}\"\n"),
+        "",
+    );
+    let id = env.start_run("who", json!({}));
+    let run = env.wait_done(&id);
+    assert_eq!(run["state"], "failed", "{run}");
+    let err = run["error"].as_str().unwrap_or("");
+    assert!(err.contains("os_user") && err.contains("root"), "{err}");
+    // The data dir is opened up for traversal only (not listing).
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(env.data_dir().join("runs"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o007, 0o001, "{mode:o}");
+}

@@ -6,6 +6,11 @@
 #   sudo systemctl enable --now cue
 #
 # In /etc/cue/server.toml use: data_dir = "/var/lib/cue"
+#
+# To run scripts as a separate user (so they can't read Cue's database), Cue
+# must run as root: set User=root and Group=root below, and set
+# [runner] os_user = "cue-scripts" in server.toml (after
+# `useradd --system --no-create-home cue-scripts`).
 
 [Unit]
 Description=Cue: a web UI and API for your scripts

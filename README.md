@@ -234,12 +234,15 @@ url_prefixes = ["https://ntfy.sh/", "https://hooks.slack.com/"]   # default: ["h
   writable, there's enough free disk and the config has loaded, and answers 503 naming the failed check (point load
   balancers and Kubernetes readiness probes at it).
 - **Disk:** output is capped at 100 MB per run unless a script sets `max_output` (`[runner] max_output`). Below 1 GB
-  free on the data disk (`[runner] min_free_space`), new runs are refused with 507 and the Admin page warns.
+  free on the data disk (`[runner] min_free_space`), new runs are refused with 507 and the Admin page warns. A run whose
+  artifacts pass 1 GB (`[runner] max_artifacts`, or the script's `max_artifacts`) is killed and its artifacts deleted.
 - **Logs:** plain text on stderr by default. `--log-format json` (or `CUE_LOG_FORMAT=json`) prints one JSON object per
   line for log shippers.
-- **Security:** scripts get a clean environment (not Cue's), and the data directory is kept private to Cue's user
-  (0700). Scripts still run as the same OS user as Cue, so treat anyone who can run an arbitrary-command script
-  (like an interactive shell) as having access to the host. See the [configuration reference](docs/config.md#templates).
+- **Security:** scripts get a clean environment (not Cue's), and the data directory is kept private to Cue's user.
+  By default scripts run as Cue's own OS user, so anyone who can run an arbitrary-command script (like an
+  interactive shell) can read Cue's database. To prevent that, run Cue as root with `[runner] os_user = "cue-scripts"`:
+  scripts then run as that user and can reach only their own run's files. See
+  [Running scripts as another user](docs/config.md#running-scripts-as-another-user).
 
 ### Backups and upgrades
 

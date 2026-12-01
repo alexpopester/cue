@@ -62,6 +62,15 @@ Build without OIDC (smaller, no TLS stack) with `--build-arg CARGO_FEATURES=`.
   process in it, scripts included. Runs that were active when the container stopped show up as `lost`.
 - **Script tools:** scripts run inside the container, which has only a POSIX `sh` (busybox). Build
   `FROM cue` and add the tools your scripts need.
+- **Scripts as a separate user:** by default the image runs Cue as uid 10001, and scripts run as that user too. To keep
+  scripts away from Cue's database, start the container as root and set an `os_user`. The image already has a
+  `nobody` user:
+
+  ```sh
+  docker run -d --user 0 ... cue      # with [runner] os_user = "nobody" in your server.toml
+  ```
+
+  Cue then runs as root inside the container, and every script runs as `nobody`.
 - **Image hardening:**
   - runs as uid 10001
   - `tini` is PID 1 and reaps orphaned processes

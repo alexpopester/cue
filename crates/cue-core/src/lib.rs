@@ -4,6 +4,7 @@
 //! See `docs/DESIGN.md` §5–§7.
 
 pub mod access;
+pub mod account;
 pub mod config;
 pub mod cron;
 pub mod glob;

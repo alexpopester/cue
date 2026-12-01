@@ -45,6 +45,8 @@ unit: `512`, `64kb`, `100mb`, `1gb` (binary multiples; `k`, `m`, `g` also work).
 | `on_limit` | `"queue"` \| `"reject"` | `"queue"` | What happens to a run over `max_concurrent`: wait for a slot, or fail with HTTP 409. |
 | `concurrency_key` | template | | Count `max_concurrent` per rendered key, e.g. `"{env}"` = one run per environment. |
 | `max_output` | size | `[runner] max_output` (100 MB) | Stop recording output past this size. The run carries on, and is marked truncated. |
+| `max_artifacts` | size | `[runner] max_artifacts` (1 GB) | If `$RUN_ARTIFACTS_DIR` grows past this, the run is killed, marked failed and its artifacts deleted. Checked every second and when the run ends. |
+| `os_user` | string | `[runner] os_user` | Run the script as this Unix user: a name from `/etc/passwd`, a uid, or `"uid:gid"`. See [Running scripts as another user](#running-scripts-as-another-user). |
 | `artifacts` | array of globs | `[]` | Files the script is expected to write to `$RUN_ARTIFACTS_DIR`. The run page shows them. |
 | `collect` | array of templates | `[]` | Files to copy into the artifacts when the run ends. See [collect](#collect). |
 | `allow_secret_inputs` | bool | `false` | Let `command` option sources use `secret` parameters. |
@@ -84,10 +86,37 @@ Scripts don't inherit Cue's own environment. They get only `PATH`, `HOME`, `USER
 Cue (an OIDC secret in an environment variable, say) doesn't reach scripts that way. `command` option sources get the
 same clean environment.
 
-> **Scripts are as trusted as Cue itself.** They run as the same OS user, so a script that runs arbitrary commands
-> (an interactive shell, or one that passes text to `sh -c`) can read Cue's data directory: the database, other runs'
-> output and the secret files `server.toml` points at. Only give such scripts to people you'd trust with the host.
-> Running scripts as a separate OS user isn't built yet.
+> **Without `os_user`, scripts are as trusted as Cue itself.** They run as the same OS user, so a script that runs
+> arbitrary commands (an interactive shell, or one that passes text to `sh -c`) can read Cue's data directory: the
+> database, other runs' output and the secret files `server.toml` points at. Set `os_user` (below), or only give such
+> scripts to people you'd trust with the host.
+
+### Running scripts as another user
+
+With `os_user`, a script runs as a separate Unix user, so it can't read Cue's database, secrets or other runs. Set
+a default for every script in `server.toml` and override it per script:
+
+```toml
+# server.toml
+[runner]
+os_user = "cue-scripts"            # e.g. useradd --system --no-create-home cue-scripts
+
+# scripts/backup.toml
+os_user = "backup"                 # this one needs the backup user's files
+```
+
+- **Cue must run as root** to switch users. A script whose `os_user` is Cue's own user needs no privileges. When Cue
+  runs as root, set `[runner] os_user`, or scripts without their own run as root (Cue logs a warning at startup).
+- For the run, the script's user owns `$RUN_ARTIFACTS_DIR`, `$RUN_RESULT_JSON`, `$RUN_PARAMS_JSON` and uploaded files.
+  Afterwards Cue takes them back. It doesn't follow symlinks while doing that, and changes only files that user owns.
+- Cue's data directory becomes passable but not listable (mode 0711). Every file in it stays private to Cue except
+  the run's own files above.
+- The script gets the account's `HOME`, `USER`, `LOGNAME` and `SHELL`. It gets only the account's primary group,
+  not its supplementary groups.
+- `command` option sources run as the same user.
+- `cwd`, the script itself and anything it reads must be accessible to that user.
+- Names are looked up in `/etc/passwd`. For users from LDAP or SSSD, use the numeric `"uid:gid"` form.
+- Without root, a run that needs to switch users fails, and its error says Cue must run as root.
 
 ### Parameters
 
@@ -224,6 +253,8 @@ allowed_collect_roots = []         # directories `collect` may copy from
 max_concurrent = 16                # runs at once across all scripts; more are queued
 max_output = "100mb"               # output limit for scripts without their own max_output ("0": none)
 min_free_space = "1gb"             # refuse new runs (HTTP 507) when the data disk has less free ("0": no check)
+max_artifacts = "1gb"              # artifact limit per run for scripts without their own ("0": none)
+# os_user = "cue-scripts"          # Unix user for scripts without their own os_user (Cue must run as root)
 
 [auth]
 mode = "none"                      # none | local | proxy | oidc

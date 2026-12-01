@@ -707,3 +707,32 @@ fn file_parameters() {
         assert!(msg.contains(want), "{want}: {msg}");
     }
 }
+
+#[test]
+fn os_user_and_max_artifacts_are_checked() {
+    let base = "name = \"S\"\ncommand = [\"true\"]\n";
+    assert_error(&format!("{base}os_user = \"a b\"\n"), "os_user");
+    assert_error(
+        &format!("{base}max_artifacts = \"lots\"\n"),
+        "max_artifacts",
+    );
+    assert!(
+        errors_for(&format!(
+            "{base}os_user = \"deploy\"\nmax_artifacts = \"2GB\"\n"
+        ))
+        .is_empty()
+    );
+
+    let d = TempDir::new();
+    fs::write(d.0.join("server.toml"), "[runner]\nos_user = \"1:x\"\n").unwrap();
+    let err = ServerConfig::load(&d.0).unwrap_err();
+    assert!(err.contains("runner.os_user"), "{err}");
+    fs::write(
+        d.0.join("server.toml"),
+        "[runner]\nos_user = \"scripts\"\nmax_artifacts = \"5gb\"\n",
+    )
+    .unwrap();
+    let cfg = ServerConfig::load(&d.0).unwrap();
+    assert_eq!(cfg.runner.os_user.as_deref(), Some("scripts"));
+    assert_eq!(cfg.runner.max_artifacts, 5 << 30);
+}

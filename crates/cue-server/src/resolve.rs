@@ -48,6 +48,8 @@ type CacheKey = (String, String, String, Vec<String>);
 #[derive(Default)]
 pub struct Resolver {
     cache: Mutex<HashMap<CacheKey, (Instant, Vec<Opt>)>>,
+    /// `[runner] os_user`: option commands run as the script's user too.
+    default_os_user: Option<String>,
 }
 
 fn render_values(values: &BTreeMap<String, Value>) -> BTreeMap<String, RenderValue> {
@@ -60,6 +62,11 @@ fn render_values(values: &BTreeMap<String, Value>) -> BTreeMap<String, RenderVal
 impl Resolver {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_os_user(mut self, os_user: Option<String>) -> Self {
+        self.default_os_user = os_user;
+        self
     }
 
     pub async fn resolve(
@@ -182,7 +189,15 @@ impl Resolver {
                         return Ok(opts.clone());
                     }
                 }
-                let opts = run_source(&argv, script.cwd.as_deref(), *timeout, *max_bytes).await?;
+                let account = crate::runner::os_account(script, self.default_os_user.as_deref())?;
+                let opts = run_source(
+                    &argv,
+                    script.cwd.as_deref(),
+                    account.as_ref(),
+                    *timeout,
+                    *max_bytes,
+                )
+                .await?;
                 if !ttl.is_zero() {
                     let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
                     cache.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(3600));
@@ -214,14 +229,23 @@ fn mask_secrets(script: &Script, values: &BTreeMap<String, Value>) -> BTreeMap<S
 async fn run_source(
     argv: &[String],
     cwd: Option<&std::path::Path>,
+    account: Option<&cue_core::account::Account>,
     timeout: Duration,
     max_bytes: u64,
 ) -> Result<Vec<Opt>, String> {
     let mut cmd = tokio::process::Command::new(&argv[0]);
     cmd.args(&argv[1..])
         .env_clear()
-        .envs(cue_core::spec::inherited_env())
-        .stdin(Stdio::null())
+        .envs(cue_core::spec::inherited_env());
+    if let Some(a) = account {
+        cmd.env("HOME", &a.home)
+            .env("USER", &a.name)
+            .env("LOGNAME", &a.name);
+        if crate::runner::switches_user(a) {
+            cmd.uid(a.uid).gid(a.gid);
+        }
+    }
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
