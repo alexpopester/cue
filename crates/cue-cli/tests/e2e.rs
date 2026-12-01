@@ -528,3 +528,20 @@ fn json_log_format() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("CUE_LOG_FORMAT"));
 }
+
+#[test]
+fn data_dir_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::new(&[("hello", HELLO)]);
+    let id = env.start_run("hello", json!({}));
+    env.wait_done(&id);
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let data = env.data_dir();
+    assert_eq!(mode(&data), 0o700, "data dir");
+    assert_eq!(mode(&data.join("cue.db")), 0o600, "database");
+    // Even an existing, too-open data dir is tightened at startup.
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (ok, _, err) = env.cli(&["user", "list"], "");
+    assert!(ok, "{err}");
+    assert_eq!(mode(&data), 0o700, "tightened by the CLI too");
+}

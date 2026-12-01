@@ -219,6 +219,8 @@ async fn run_source(
 ) -> Result<Vec<Opt>, String> {
     let mut cmd = tokio::process::Command::new(&argv[0]);
     cmd.args(&argv[1..])
+        .env_clear()
+        .envs(cue_core::spec::inherited_env())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

@@ -197,7 +197,10 @@ fn run_inner(run_dir: &Path, opts: Options) -> Result<ExitInfo, String> {
         _ => (&spec.argv[0], spec.argv[1..].iter().collect()),
     };
     let mut cmd = Command::new(program);
-    cmd.args(args).envs(&spec.env);
+    cmd.args(args)
+        .env_clear()
+        .envs(spec::inherited_env())
+        .envs(&spec.env);
     match &pty {
         Some((_, slave)) => {
             let io = |f: &File| f.try_clone().map(Stdio::from);

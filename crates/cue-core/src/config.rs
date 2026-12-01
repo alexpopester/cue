@@ -1301,12 +1301,27 @@ impl AuthMode {
 #[serde(deny_unknown_fields, default)]
 pub struct RunnerConfig {
     pub max_concurrent: u32,
+    /// Output limit for scripts that don't set `max_output` (0: none).
+    #[serde(deserialize_with = "de_size")]
+    pub max_output: u64,
+    /// Refuse new runs when the data dir's disk has less free (0: no check).
+    #[serde(deserialize_with = "de_size")]
+    pub min_free_space: u64,
 }
 
 impl Default for RunnerConfig {
     fn default() -> Self {
-        Self { max_concurrent: 16 }
+        Self {
+            max_concurrent: 16,
+            max_output: 100 << 20,
+            min_free_space: 1 << 30,
+        }
     }
+}
+
+fn de_size<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    let s = String::deserialize(d)?;
+    units::parse_size(&s).map_err(serde::de::Error::custom)
 }
 
 /// Where users may point personal notification subscriptions. Users

@@ -15,7 +15,7 @@ blake2.workspace = true
 getrandom.workspace = true
 futures-core.workspace = true
 rusqlite.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["fs"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

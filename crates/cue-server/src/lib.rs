@@ -180,7 +180,7 @@ async fn readyz(
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     let st2 = st.clone();
-    let (db, runs) = tokio::task::spawn_blocking(move || {
+    let (db, runs, disk) = tokio::task::spawn_blocking(move || {
         let db = st2.store.check_writable().map_err(|e| e.to_string());
         let probe = st2
             .runner
@@ -188,10 +188,15 @@ async fn readyz(
             .join(format!(".readyz-{}", std::process::id()));
         let runs = std::fs::write(&probe, b"").map_err(|e| e.to_string());
         let _ = std::fs::remove_file(&probe);
-        (db, runs)
+        let disk = match st2.runner.disk() {
+            Ok((_, false)) => Ok(()),
+            Ok((free, true)) => Err(format!("only {} MB free", free >> 20)),
+            Err(e) => Err(e),
+        };
+        (db, runs, disk)
     })
     .await
-    .unwrap_or_else(|e| (Err(e.to_string()), Err(e.to_string())));
+    .unwrap_or_else(|e| (Err(e.to_string()), Err(e.to_string()), Err(e.to_string())));
     let config: Result<(), String> = if *st.loaded_at.read().unwrap_or_else(|p| p.into_inner()) > 0
     {
         Ok(())
@@ -200,7 +205,12 @@ async fn readyz(
     };
     let mut ready = true;
     let mut checks = serde_json::Map::new();
-    for (name, r) in [("database", db), ("runs_dir", runs), ("config", config)] {
+    for (name, r) in [
+        ("database", db),
+        ("runs_dir", runs),
+        ("disk", disk),
+        ("config", config),
+    ] {
         if let Err(e) = &r {
             ready = false;
             warn!("readyz: {name}: {e}");
@@ -262,8 +272,7 @@ pub fn build_state(opts: &ServeOptions, cfg: &ServerConfig) -> Result<Arc<AppSta
     let runs_dir = data_dir.join("runs");
     std::fs::create_dir_all(&runs_dir)
         .map_err(|e| format!("cannot create {}: {e}", runs_dir.display()))?;
-    let store =
-        Arc::new(Store::open(&data_dir.join("cue.db")).map_err(|e| format!("open database: {e}"))?);
+    let store = Arc::new(open_private_store(&data_dir)?);
     let access = match AccessConfig::load(&opts.config_dir) {
         Ok(a) => a,
         Err(e) if cfg.auth.mode != AuthMode::None => return Err(e),
@@ -287,6 +296,8 @@ pub fn build_state(opts: &ServeOptions, cfg: &ServerConfig) -> Result<Arc<AppSta
         opts.supervisor_exe.clone(),
         cfg.runner.max_concurrent,
     );
+    runner.default_max_output = cfg.runner.max_output;
+    runner.min_free_space = cfg.runner.min_free_space;
     runner.collect_roots = cfg
         .allowed_collect_roots
         .iter()
@@ -460,5 +471,28 @@ pub fn open_store(config_dir: &Path) -> Result<Store, String> {
     let data_dir = resolve_dir(config_dir, &cfg.data_dir);
     std::fs::create_dir_all(&data_dir)
         .map_err(|e| format!("cannot create {}: {e}", data_dir.display()))?;
-    Store::open(&data_dir.join("cue.db")).map_err(|e| format!("open database: {e}"))
+    open_private_store(&data_dir)
+}
+
+/// The data dir holds the database, every run's output and in-flight
+/// secrets (`params.json`), so it is private to Cue's user: 0700, and the
+/// database files 0600. Existing, looser permissions are tightened.
+fn open_private_store(data_dir: &Path) -> Result<Store, String> {
+    use std::os::unix::fs::PermissionsExt;
+    // Not fatal: Cue may not own a directory an admin set up for it.
+    let private = |p: &Path, mode: u32| {
+        if let Err(e) = std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)) {
+            warn!("cannot restrict {} to {mode:o}: {e}", p.display());
+        }
+    };
+    private(data_dir, 0o700);
+    let db = data_dir.join("cue.db");
+    let store = Store::open(&db).map_err(|e| format!("open database: {e}"))?;
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let p = PathBuf::from(format!("{}{suffix}", db.display()));
+        if p.exists() {
+            private(&p, 0o600);
+        }
+    }
+    Ok(store)
 }

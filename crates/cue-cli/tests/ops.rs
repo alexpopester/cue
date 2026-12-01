@@ -734,3 +734,36 @@ permissions = ["view", "run", "view_runs:all"]
 }
 
 const OTHER_SCRIPT: &str = "name = \"Other\"\ntags = [\"internal\"]\ncommand = [\"true\"]\n";
+
+const CHATTY: &str = r#"
+name = "Chatty"
+command = ["sh", "-c", "i=0; while [ $i -lt 200 ]; do echo 0123456789012345678901234567890123456789; i=$((i+1)); done"]
+"#;
+
+#[test]
+fn default_output_limit_applies_to_scripts_without_one() {
+    let env = Env::with(&[("chatty", CHATTY)], "runner.max_output = \"1kb\"\n", "");
+    let id = env.start_run("chatty", json!({}));
+    let run = env.wait_done(&id);
+    assert_eq!(run["state"], "succeeded", "{run}");
+    assert_eq!(run["truncated"], true, "{run}");
+}
+
+#[test]
+fn low_disk_space_refuses_new_runs() {
+    // No disk has this much free, so the server must consider itself full.
+    let env = Env::with(
+        &[("chatty", CHATTY)],
+        "runner.min_free_space = \"1000000gb\"\n",
+        "",
+    );
+    let r = env.post("/api/v1/runs", json!({"script": "chatty"}));
+    assert_eq!(r.status, 507, "{}", r.body);
+    assert!(r.body.contains("free"), "{}", r.body);
+    let ready = env.get("/readyz");
+    assert_eq!(ready.status, 503);
+    assert_eq!(ready.json()["checks"]["disk"], "failed");
+    let storage = env.get("/api/v1/admin/storage").json();
+    assert!(storage["free_bytes"].as_u64().unwrap() > 0, "{storage}");
+    assert_eq!(storage["low_disk"], true, "{storage}");
+}

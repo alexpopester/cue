@@ -502,6 +502,14 @@ async fn start_run(
                 &msg,
             )))
         }
+        Err(SubmitError::LowDisk(msg)) => {
+            claimed.restore(st);
+            Err(ApiError::from(problem(
+                StatusCode::INSUFFICIENT_STORAGE,
+                "Low disk space",
+                &msg,
+            )))
+        }
         Err(SubmitError::Io(e)) => Err(internal(e)),
     }
 }

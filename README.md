@@ -231,10 +231,29 @@ url_prefixes = ["https://ntfy.sh/", "https://hooks.slack.com/"]   # default: ["h
   - Cleanup runs hourly. The Admin page shows disk usage and has a "Clean up now" button.
 - **Metrics:** Prometheus metrics at `/metrics`, off by default. Turn them on with `[metrics] enabled = true`, plus `token_file` to require a bearer token.
 - **Health:** `/healthz` says the process is up. `/readyz` checks that the database takes writes, the runs directory is
-  writable and the config has loaded, and answers 503 naming the failed check (point load balancers and Kubernetes
-  readiness probes at it).
+  writable, there's enough free disk and the config has loaded, and answers 503 naming the failed check (point load
+  balancers and Kubernetes readiness probes at it).
+- **Disk:** output is capped at 100 MB per run unless a script sets `max_output` (`[runner] max_output`). Below 1 GB
+  free on the data disk (`[runner] min_free_space`), new runs are refused with 507 and the Admin page warns.
 - **Logs:** plain text on stderr by default. `--log-format json` (or `CUE_LOG_FORMAT=json`) prints one JSON object per
   line for log shippers.
+- **Security:** scripts get a clean environment (not Cue's), and the data directory is kept private to Cue's user
+  (0700). Scripts still run as the same OS user as Cue, so treat anyone who can run an arbitrary-command script
+  (like an interactive shell) as having access to the host. See the [configuration reference](docs/config.md#templates).
+
+### Backups and upgrades
+
+```sh
+cue backup /backups/cue-$(date +%F).db --config /etc/cue   # safe while Cue is running
+```
+
+That copies the database: users, tokens, schedules, run history and the audit log. Run output and artifacts live as
+files under `<data_dir>/runs`; copy them with your usual tools if you need them. To restore, stop Cue and put the
+backup in place as `<data_dir>/cue.db`.
+
+To upgrade, **back up first**, then replace the binary (or image) and restart. Database migrations run on start and
+only go forward, so going back to an older version means restoring the backup. Running scripts carry on through the
+restart.
 
 ## Docker
 

@@ -355,3 +355,24 @@ fn input_is_refused_without_a_pty() {
     );
     h.join().unwrap();
 }
+
+#[test]
+fn scripts_get_a_clean_environment() {
+    // Whatever Cue itself was started with (secrets in particular) must not
+    // leak into scripts: only a short allowlist plus the script's own env.
+    assert!(
+        std::env::var_os("CARGO_MANIFEST_DIR").is_some(),
+        "cargo sets this for tests"
+    );
+    let mut spec = spec_for("env");
+    spec.env.insert("MINE".into(), "yes".into());
+    let (dir, exit) = supervise(spec);
+    assert_eq!(exit.exit_code, Some(0));
+    let out = text(&dir.0, Stream::Stdout);
+    assert!(out.contains("MINE=yes"), "{out}");
+    assert!(out.lines().any(|l| l.starts_with("PATH=")), "{out}");
+    assert!(
+        !out.contains("CARGO_MANIFEST_DIR"),
+        "inherited env leaked: {out}"
+    );
+}

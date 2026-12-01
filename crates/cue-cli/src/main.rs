@@ -16,6 +16,7 @@ USAGE:
     cue validate [--config DIR] [--json]
     cue user  add|passwd|disable|enable|list ...   (see `cue user help`)
     cue token create|list|revoke ...              (see `cue token help`)
+    cue backup <file> [--config DIR]               (a consistent copy of the database, safe while running)
     cue --version
 
 OPTIONS:
@@ -136,6 +137,7 @@ fn run() -> Result<ExitCode, String> {
         }
         "user" => admin::user(&mut parser).map(|()| ExitCode::SUCCESS),
         "token" => admin::token(&mut parser).map(|()| ExitCode::SUCCESS),
+        "backup" => admin::backup(&mut parser).map(|()| ExitCode::SUCCESS),
         "supervise" => {
             let dir: PathBuf = parser.value().map_err(|e| e.to_string())?.into();
             cue_supervisor::run(&dir, cue_supervisor::Options { detach: true })?;

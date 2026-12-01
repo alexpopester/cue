@@ -61,11 +61,15 @@ async fn storage(
     })
     .await
     .map_err(internal)?;
+    let (free_bytes, low_disk) = st.runner.disk().unwrap_or((0, false));
     let r = &st.retention;
     ok(json!({
         "runs": runs,
         "runs_bytes": runs_bytes,
         "database_bytes": database_bytes,
+        "free_bytes": free_bytes,
+        "min_free_bytes": st.runner.min_free_space,
+        "low_disk": low_disk,
         "retention": {
             "keep_days": r.keep_days,
             "keep_runs": r.keep_runs,

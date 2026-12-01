@@ -297,6 +297,14 @@ impl Store {
         Self::init(Connection::open_in_memory()?)
     }
 
+    /// A consistent copy of the whole database at `dest` (SQLite `VACUUM
+    /// INTO`): safe while the server is running. Fails if `dest` exists.
+    pub fn backup_to(&self, dest: &Path) -> Result<()> {
+        self.conn()
+            .execute("VACUUM INTO ?1", [dest.to_string_lossy()])?;
+        Ok(())
+    }
+
     /// Readiness: take the write lock and let go (proves the database
     /// file and its journal are writable without changing anything).
     pub fn check_writable(&self) -> Result<()> {
