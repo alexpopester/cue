@@ -510,6 +510,14 @@ async fn start_run(
                 &msg,
             )))
         }
+        Err(SubmitError::OsUser(msg)) => {
+            claimed.restore(st);
+            Err(ApiError::from(problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Script misconfigured",
+                &msg,
+            )))
+        }
         Err(SubmitError::Io(e)) => Err(internal(e)),
     }
 }

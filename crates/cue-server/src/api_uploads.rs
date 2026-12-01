@@ -154,6 +154,11 @@ async fn upload(
 
     let dir = uploads_dir(&st.data_dir);
     tokio::fs::create_dir_all(&dir).await.map_err(internal)?;
+    // Private even when the data dir is traversable (os_user).
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tokio::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).await;
+    }
     let upload_id = format!("upl_{}", crate::secret::random_hex(16));
     let part = dir.join(format!("{upload_id}.part"));
     let size = match receive(req, &part, max).await {

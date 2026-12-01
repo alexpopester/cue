@@ -28,6 +28,8 @@ fn spec_for(script: &str) -> SupervisorSpec {
         mask: vec![],
         pty: None,
         pty_exec: vec![],
+        max_artifacts: None,
+        os_user: None,
     }
 }
 
@@ -375,4 +377,132 @@ fn scripts_get_a_clean_environment() {
         !out.contains("CARGO_MANIFEST_DIR"),
         "inherited env leaked: {out}"
     );
+}
+
+fn with_artifacts(spec: &SupervisorSpec) -> RunDir {
+    let dir = prepare(spec);
+    std::fs::create_dir_all(dir.0.join(spec::ARTIFACTS)).unwrap();
+    dir
+}
+
+#[test]
+fn artifacts_over_the_limit_kill_the_run_and_are_deleted() {
+    let mut spec =
+        spec_for("head -c 5000 /dev/zero > \"$ART/big\"; echo wrote; sleep 30; echo never");
+    spec.max_artifacts = Some(1000);
+    let dir = with_artifacts(&spec);
+    let art = dir.0.join(spec::ARTIFACTS);
+    // The script finds its artifacts dir through the env, like RUN_ARTIFACTS_DIR.
+    spec.env
+        .insert("ART".into(), art.to_string_lossy().into_owned());
+    std::fs::write(dir.0.join(spec::SPEC), serde_json::to_vec(&spec).unwrap()).unwrap();
+
+    let started = Instant::now();
+    let exit = run(&dir.0, Options { detach: false }).unwrap();
+    assert!(started.elapsed() < Duration::from_secs(10), "not killed");
+    assert_eq!(exit.state, RunState::Failed);
+    assert!(
+        exit.error
+            .as_deref()
+            .unwrap_or("")
+            .contains("max_artifacts"),
+        "{exit:?}"
+    );
+    assert_eq!(std::fs::read_dir(&art).unwrap().count(), 0, "not deleted");
+    let sys = text(&dir.0, Stream::System);
+    assert!(sys.contains("over max_artifacts"), "{sys}");
+    assert!(!text(&dir.0, Stream::Stdout).contains("never"));
+}
+
+#[test]
+fn artifacts_written_just_before_exit_are_still_checked() {
+    let mut spec = spec_for("head -c 5000 /dev/zero > \"$ART/big\"");
+    spec.max_artifacts = Some(1000);
+    let dir = with_artifacts(&spec);
+    let art = dir.0.join(spec::ARTIFACTS);
+    spec.env
+        .insert("ART".into(), art.to_string_lossy().into_owned());
+    std::fs::write(dir.0.join(spec::SPEC), serde_json::to_vec(&spec).unwrap()).unwrap();
+    let exit = run(&dir.0, Options { detach: false }).unwrap();
+    assert_eq!(exit.state, RunState::Failed, "{exit:?}");
+    assert_eq!(std::fs::read_dir(&art).unwrap().count(), 0);
+
+    // Under the limit: untouched.
+    let mut spec = spec_for("head -c 500 /dev/zero > \"$ART/small\"");
+    spec.max_artifacts = Some(1000);
+    let dir = with_artifacts(&spec);
+    let art = dir.0.join(spec::ARTIFACTS);
+    spec.env
+        .insert("ART".into(), art.to_string_lossy().into_owned());
+    std::fs::write(dir.0.join(spec::SPEC), serde_json::to_vec(&spec).unwrap()).unwrap();
+    let exit = run(&dir.0, Options { detach: false }).unwrap();
+    assert_eq!(exit.state, RunState::Succeeded, "{exit:?}");
+    assert!(art.join("small").exists());
+}
+
+fn me() -> (u32, u32) {
+    (
+        rustix::process::geteuid().as_raw(),
+        rustix::process::getegid().as_raw(),
+    )
+}
+
+#[test]
+fn os_user_sets_the_accounts_environment() {
+    // Cue's own uid: no switch needed, but HOME/USER come from the account.
+    let (uid, gid) = me();
+    let mut spec = spec_for("echo \"$HOME|$USER|$LOGNAME|$SHELL\"; id -u");
+    spec.os_user = Some(cue_core::account::Account {
+        name: "scripts".into(),
+        uid,
+        gid,
+        home: "/home/scripts".into(),
+        shell: "/bin/sh".into(),
+    });
+    let (dir, exit) = supervise(spec);
+    assert_eq!(exit.exit_code, Some(0), "{exit:?}");
+    let out = text(&dir.0, Stream::Stdout);
+    assert!(
+        out.contains("/home/scripts|scripts|scripts|/bin/sh"),
+        "{out}"
+    );
+    assert!(out.contains(&uid.to_string()), "{out}");
+}
+
+#[test]
+fn os_user_without_privileges_fails_clearly() {
+    let (uid, gid) = me();
+    if uid == 0 {
+        return; // root can switch; covered by the Docker test.
+    }
+    let mut spec = spec_for("echo should-not-run");
+    spec.os_user = Some(cue_core::account::Account {
+        name: "other".into(),
+        uid: if uid == 65534 { 65533 } else { 65534 },
+        gid,
+        home: "/".into(),
+        shell: String::new(),
+    });
+    let dir = with_artifacts(&spec);
+    let exit = run(&dir.0, Options { detach: false }).unwrap();
+    assert_eq!(exit.state, RunState::Failed);
+    let err = exit.error.unwrap_or_default();
+    assert!(
+        err.contains("os_user \"other\"") && err.contains("root"),
+        "{err}"
+    );
+    assert!(!text(&dir.0, Stream::Stdout).contains("should-not-run"));
+}
+
+#[test]
+fn run_files_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, _) = supervise(spec_for("echo hi"));
+    for f in [spec::FRAMES, spec::LOG, spec::EXIT] {
+        let mode = std::fs::metadata(dir.0.join(f))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o077, 0, "{f} is {mode:o}");
+    }
 }

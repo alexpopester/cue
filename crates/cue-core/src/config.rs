@@ -52,6 +52,10 @@ pub struct ScriptDef {
     #[serde(default)]
     pub max_output: Option<String>,
     #[serde(default)]
+    pub max_artifacts: Option<String>,
+    #[serde(default)]
+    pub os_user: Option<String>,
+    #[serde(default)]
     pub artifacts: Vec<String>,
     #[serde(default)]
     pub collect: Vec<String>,
@@ -377,6 +381,10 @@ pub struct Script {
     pub on_limit: OnLimit,
     pub concurrency_key: Option<Vec<Part>>,
     pub max_output: Option<u64>,
+    /// Size limit for `$RUN_ARTIFACTS_DIR` (falls back to `[runner] max_artifacts`).
+    pub max_artifacts: Option<u64>,
+    /// Unix user the script runs as (falls back to `[runner] os_user`).
+    pub os_user: Option<String>,
     pub retention: ScriptRetention,
     /// Declared artifact patterns (shown as placeholders when missing).
     pub artifacts: Vec<String>,
@@ -659,6 +667,13 @@ fn compile(
         .max_output
         .as_deref()
         .and_then(|s| e.take(units::parse_size(s).map_err(|m| format!("max_output: {m}"))));
+    let max_artifacts = def
+        .max_artifacts
+        .as_deref()
+        .and_then(|s| e.take(units::parse_size(s).map_err(|m| format!("max_artifacts: {m}"))));
+    if let Some(u) = &def.os_user {
+        e.take(crate::account::validate(u));
+    }
 
     // Not-yet-implemented features fail loudly rather than being silently ignored.
     for pat in &def.artifacts {
@@ -745,6 +760,8 @@ fn compile(
         on_limit: def.on_limit,
         concurrency_key,
         max_output,
+        max_artifacts,
+        os_user: def.os_user.clone(),
         retention: def.retention,
         artifacts: def.artifacts,
         interactive: def.interactive,
@@ -1307,6 +1324,11 @@ pub struct RunnerConfig {
     /// Refuse new runs when the data dir's disk has less free (0: no check).
     #[serde(deserialize_with = "de_size")]
     pub min_free_space: u64,
+    /// Artifact size limit per run for scripts without `max_artifacts` (0: none).
+    #[serde(deserialize_with = "de_size")]
+    pub max_artifacts: u64,
+    /// Unix user for scripts without `os_user` (none: Cue's own user).
+    pub os_user: Option<String>,
 }
 
 impl Default for RunnerConfig {
@@ -1315,6 +1337,8 @@ impl Default for RunnerConfig {
             max_concurrent: 16,
             max_output: 100 << 20,
             min_free_space: 1 << 30,
+            max_artifacts: 1 << 30,
+            os_user: None,
         }
     }
 }
@@ -1434,6 +1458,10 @@ impl ServerConfig {
                          (otherwise anyone could send identity headers)",
                         path.display()
                     ));
+                }
+                if let Some(u) = &cfg.runner.os_user {
+                    crate::account::validate(u)
+                        .map_err(|m| format!("{}: runner.{m}", path.display()))?;
                 }
                 let mut cfg = cfg;
                 for (name, ch) in cfg.channels.iter_mut() {

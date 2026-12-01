@@ -19,6 +19,8 @@ pub const LOG: &str = "output.log";
 pub const EXIT: &str = "exit.json";
 pub const PID: &str = "supervisor.pid";
 pub const SOCK: &str = "control.sock";
+/// `$RUN_RESULT_JSON`: the result card a script may write.
+pub const RESULT: &str = "result.json";
 pub const ARTIFACTS: &str = "artifacts";
 /// Files uploaded for `file` parameters.
 pub const INPUTS: &str = "inputs";
@@ -56,6 +58,14 @@ pub struct SupervisorSpec {
     /// (it still gets the PTY, but Ctrl-C and `/dev/tty` won't work).
     #[serde(default)]
     pub pty_exec: Vec<String>,
+    /// Size limit for the artifacts dir; the run is killed past it.
+    #[serde(default)]
+    pub max_artifacts: Option<u64>,
+    /// Run the script as this Unix user (`os_user`). The supervisor hands
+    /// the run's inputs, params file, result file and artifacts dir to it
+    /// for the run, and takes them back afterwards.
+    #[serde(default)]
+    pub os_user: Option<crate::account::Account>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

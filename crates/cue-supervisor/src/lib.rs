@@ -8,6 +8,7 @@
 //! cap → kill leftover group members → write `exit.json` atomically.
 
 mod mask;
+mod owner;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -46,7 +47,14 @@ enum Ending {
     Stop,
     Kill,
     Timeout,
+    /// The artifacts dir grew past `max_artifacts`.
+    Artifacts,
 }
+
+/// How often the artifacts dir is measured against `max_artifacts`.
+const ARTIFACT_CHECK: Duration = Duration::from_secs(1);
+
+const PRIV_HINT: &str = "Cue must run as root to use os_user";
 
 fn now_us() -> u64 {
     std::time::SystemTime::now()
@@ -69,6 +77,7 @@ impl Output {
             OpenOptions::new()
                 .create(true)
                 .append(true)
+                .mode(0o600)
                 .open(dir.join(name))
         };
         Ok(Self {
@@ -196,11 +205,32 @@ fn run_inner(run_dir: &Path, opts: Options) -> Result<ExitInfo, String> {
         (Some(_), Some((helper, rest))) => (helper, rest.iter().chain(&spec.argv).collect()),
         _ => (&spec.argv[0], spec.argv[1..].iter().collect()),
     };
+    // `os_user`: give the script its files, then switch to it at exec.
+    let switch = spec.os_user.as_ref().filter(|a| owner::needs_switch(a));
+    let handed = match switch {
+        Some(a) => owner::hand_over(run_dir, a).map_err(|e| {
+            format!(
+                "os_user {:?}: cannot hand the run's files over ({e}); {}",
+                a.name, PRIV_HINT
+            )
+        }),
+        None => Ok(()),
+    };
     let mut cmd = Command::new(program);
-    cmd.args(args)
-        .env_clear()
-        .envs(spec::inherited_env())
-        .envs(&spec.env);
+    cmd.args(args).env_clear().envs(spec::inherited_env());
+    if let Some(a) = &spec.os_user {
+        cmd.env("HOME", &a.home)
+            .env("USER", &a.name)
+            .env("LOGNAME", &a.name);
+        if !a.shell.is_empty() {
+            cmd.env("SHELL", &a.shell);
+        }
+    }
+    cmd.envs(&spec.env);
+    if let Some(a) = switch {
+        // std drops supplementary groups when switching from root.
+        cmd.uid(a.uid).gid(a.gid);
+    }
     match &pty {
         Some((_, slave)) => {
             let io = |f: &File| f.try_clone().map(Stdio::from);
@@ -222,14 +252,34 @@ fn run_inner(run_dir: &Path, opts: Options) -> Result<ExitInfo, String> {
     if let Some(cwd) = &spec.cwd {
         cmd.current_dir(cwd);
     }
-    let spawned = cmd.spawn();
+    if let (Some(a), Some((_, slave))) = (switch, &pty) {
+        // So the script can reopen its terminal by name (tty, ssh, sudo).
+        let _ = rustix::fs::fchown(
+            slave,
+            Some(rustix::fs::Uid::from_raw(a.uid)),
+            Some(rustix::fs::Gid::from_raw(a.gid)),
+        );
+    }
+    let spawned = handed.and_then(|()| {
+        cmd.spawn().map_err(|e| {
+            let hint = match switch {
+                Some(a) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    format!(" (switching to os_user {:?}: {PRIV_HINT})", a.name)
+                }
+                _ => String::new(),
+            };
+            format!("failed to start {:?}: {e}{hint}", spec.argv[0])
+        })
+    });
     // Close our copies of the slave side, or the master never sees EOF.
     drop(cmd);
     let master = pty.map(|(m, _slave)| m);
     let mut child = match spawned {
         Ok(c) => c,
-        Err(e) => {
-            let msg = format!("failed to start {:?}: {e}", spec.argv[0]);
+        Err(msg) => {
+            if let Some(a) = switch {
+                owner::take_back(run_dir, a);
+            }
             out.system(&msg);
             let info = ExitInfo {
                 state: RunState::Failed,
@@ -307,6 +357,8 @@ fn run_inner(run_dir: &Path, opts: Options) -> Result<ExitInfo, String> {
     let mut status: Option<std::io::Result<ExitStatus>> = None;
     let mut eofs = 0;
     let mut drain_deadline: Option<Instant> = None;
+    let artifacts_dir = run_dir.join(spec::ARTIFACTS);
+    let mut next_artifact_check = Instant::now() + ARTIFACT_CHECK;
 
     let signal = |sig: Signal| {
         let _ = rustix::process::kill_process_group(pgid, sig);
@@ -400,6 +452,20 @@ fn run_inner(run_dir: &Path, opts: Options) -> Result<ExitInfo, String> {
                 signal(Signal::TERM);
                 kill_at = Some(Instant::now() + grace);
             }
+            if let Some(max) = spec.max_artifacts
+                && ending != Ending::Artifacts
+                && Instant::now() >= next_artifact_check
+            {
+                next_artifact_check = Instant::now() + ARTIFACT_CHECK;
+                let size = owner::dir_size(&artifacts_dir);
+                if size > max {
+                    ending = Ending::Artifacts;
+                    out.system(&format!(
+                        "artifacts reached {size} bytes, over max_artifacts ({max}); killing the run"
+                    ));
+                    signal(Signal::KILL);
+                }
+            }
             if kill_at.is_some_and(|t| Instant::now() >= t) {
                 out.system("grace period elapsed; sending SIGKILL");
                 signal(Signal::KILL);
@@ -418,6 +484,30 @@ fn run_inner(run_dir: &Path, opts: Options) -> Result<ExitInfo, String> {
         out.write(*stream, &rest);
     }
 
+    // A last check catches a script that wrote too much between checks and
+    // exited. Oversized artifacts are deleted: the limit protects the disk.
+    let mut artifacts_error = None;
+    if let Some(max) = spec.max_artifacts {
+        let size = owner::dir_size(&artifacts_dir);
+        if ending == Ending::Artifacts || size > max {
+            if ending == Ending::None {
+                ending = Ending::Artifacts;
+            }
+            let deleted = match owner::clear_dir(&artifacts_dir) {
+                Ok(()) => "deleted them",
+                Err(_) => "could not delete them",
+            };
+            let msg = format!("artifacts exceeded max_artifacts ({max} bytes); {deleted}");
+            out.system(&msg);
+            artifacts_error = Some(msg);
+        }
+    }
+    if let Some(a) = switch {
+        for e in owner::take_back(run_dir, a) {
+            out.system(&format!("taking files back from os_user {:?}: {e}", a.name));
+        }
+    }
+
     let (exit_code, sig, error) = match status {
         Some(Ok(s)) => (s.code(), s.signal(), None),
         Some(Err(e)) => (None, None, Some(format!("wait failed: {e}"))),
@@ -431,6 +521,7 @@ fn run_inner(run_dir: &Path, opts: Options) -> Result<ExitInfo, String> {
         Ending::Timeout => RunState::TimedOut,
         Ending::Kill => RunState::Killed,
         Ending::Stop => RunState::Stopped,
+        Ending::Artifacts => RunState::Failed,
         Ending::None if exit_code == Some(0) => RunState::Succeeded,
         Ending::None => RunState::Failed,
     };
@@ -441,7 +532,7 @@ fn run_inner(run_dir: &Path, opts: Options) -> Result<ExitInfo, String> {
         started_at,
         ended_at: cue_core::now_ms(),
         truncated: out.truncated,
-        error,
+        error: artifacts_error.or(error),
     };
     let r = finish(info, &shutdown);
     let _ = ctl_thread.join();
@@ -497,7 +588,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .create(true)
         .write(true)
         .truncate(true)
-        .mode(0o644)
+        .mode(0o600)
         .open(&tmp)
         .map_err(|e| e.to_string())?;
     f.write_all(bytes)

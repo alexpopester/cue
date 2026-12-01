@@ -32,6 +32,8 @@ pub enum SubmitError {
     LimitReached(String),
     /// Less than `min_free_space` left on the data disk.
     LowDisk(String),
+    /// The script's `os_user` can't be resolved.
+    OsUser(String),
     Io(String),
 }
 
@@ -53,6 +55,10 @@ pub struct Runner {
     pub default_max_output: u64,
     /// `[runner] min_free_space` (0: no check).
     pub min_free_space: u64,
+    /// `[runner] max_artifacts` for scripts without their own (0: none).
+    pub default_max_artifacts: u64,
+    /// `[runner] os_user` for scripts without their own.
+    pub default_os_user: Option<String>,
     pub events: broadcast::Sender<RunRow>,
     pump_lock: Mutex<()>,
 }
@@ -64,6 +70,44 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .mode(0o600)
         .open(path)?;
     f.write_all(bytes)
+}
+
+/// The account a script runs as: its `os_user`, else `[runner] os_user`.
+pub fn os_account(
+    script: &Script,
+    default: Option<&str>,
+) -> Result<Option<cue_core::account::Account>, String> {
+    script
+        .os_user
+        .as_deref()
+        .or(default)
+        .map(cue_core::account::lookup)
+        .transpose()
+}
+
+/// Whether running as `a` means switching away from Cue's own user.
+pub fn switches_user(a: &cue_core::account::Account) -> bool {
+    (
+        rustix::process::geteuid().as_raw(),
+        rustix::process::getegid().as_raw(),
+    ) != (a.uid, a.gid)
+}
+
+/// Let other users pass through `dir` but not list or change it (group and
+/// other: execute only). The data dir is otherwise private, so scripts
+/// running as another user couldn't reach their own run dir.
+fn allow_traverse(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(meta) = std::fs::metadata(dir) else {
+        return;
+    };
+    let mode = meta.permissions().mode() & 0o7777;
+    let want = (mode & !0o066) | 0o011;
+    if mode != want
+        && let Err(e) = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(want))
+    {
+        warn!("cannot make {} traversable for os_user: {e}", dir.display());
+    }
 }
 
 impl Runner {
@@ -90,6 +134,8 @@ impl Runner {
             max_concurrent,
             default_max_output: 0,
             min_free_space: 0,
+            default_max_artifacts: 0,
+            default_os_user: None,
             events,
             pump_lock: Mutex::new(()),
         }
@@ -151,7 +197,7 @@ impl Runner {
     /// The file lives in the run dir the server created, so the path is ours.
     fn ingest_result(&self, row: &RunRow) {
         use std::io::Read;
-        let path = self.runs_dir.join(row.id.to_string()).join("result.json");
+        let path = self.runs_dir.join(row.id.to_string()).join(spec::RESULT);
         let Ok(file) = std::fs::File::open(&path) else {
             return;
         };
@@ -162,6 +208,10 @@ impl Runner {
             let _ = self
                 .store
                 .set_result(row.id, None, Some(&format!("cannot read result: {e}")));
+            return;
+        }
+        // With `os_user` the supervisor creates the file empty for the script.
+        if bytes.is_empty() {
             return;
         }
         let stored = match cue_core::result::parse_result(&bytes) {
@@ -217,9 +267,27 @@ impl Runner {
                 self.min_free_space >> 20
             )));
         }
+        let account =
+            os_account(script, self.default_os_user.as_deref()).map_err(SubmitError::OsUser)?;
+        if let Some(a) = &account
+            && switches_user(a)
+        {
+            if let Some(data_dir) = self.runs_dir.parent() {
+                allow_traverse(data_dir);
+            }
+            allow_traverse(&self.runs_dir);
+        }
         let id = launch.run_id.unwrap_or_default();
         let dir = self.runs_dir.join(id.to_string());
         let io = |e: std::io::Error| SubmitError::Io(e.to_string());
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            // Private: output, params and results live here.
+            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+                Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(io(e)),
+                _ => {}
+            }
+        }
         std::fs::create_dir_all(dir.join(spec::ARTIFACTS)).map_err(io)?;
         if !launch.inputs.is_empty() {
             let inputs = dir.join(spec::INPUTS);
@@ -244,15 +312,15 @@ impl Runner {
             user: user.into(),
             created_at: cue_core::now_ms(),
         };
-        std::fs::write(
-            dir.join(spec::META),
-            serde_json::to_vec_pretty(&meta).unwrap_or_default(),
+        write_private(
+            &dir.join(spec::META),
+            &serde_json::to_vec_pretty(&meta).unwrap_or_default(),
         )
         .map_err(io)?;
         if !launch.collect.is_empty() {
-            std::fs::write(
-                dir.join("collect.json"),
-                serde_json::to_vec(&launch.collect).unwrap_or_default(),
+            write_private(
+                &dir.join("collect.json"),
+                &serde_json::to_vec(&launch.collect).unwrap_or_default(),
             )
             .map_err(io)?;
         }
@@ -267,7 +335,7 @@ impl Runner {
         env.insert("RUN_ID".into(), id.to_string());
         env.insert("RUN_PARAMS_JSON".into(), path(spec::PARAMS));
         env.insert("RUN_ARTIFACTS_DIR".into(), path(spec::ARTIFACTS));
-        env.insert("RUN_RESULT_JSON".into(), path("result.json"));
+        env.insert("RUN_RESULT_JSON".into(), path(spec::RESULT));
         env.insert("CUE_USER".into(), user.into());
         env.insert("CUE_TRIGGER".into(), trigger.into());
         let sup = SupervisorSpec {
@@ -293,6 +361,10 @@ impl Runner {
             } else {
                 Vec::new()
             },
+            max_artifacts: script
+                .max_artifacts
+                .or((self.default_max_artifacts > 0).then_some(self.default_max_artifacts)),
+            os_user: account,
         };
         write_private(
             &dir.join(spec::SPEC),
