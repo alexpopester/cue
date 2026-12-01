@@ -356,3 +356,38 @@ pub fn token(parser: &mut lexopt::Parser) -> Result<(), String> {
 mod rusqlite_error {
     pub type E = cue_server::store::DbError;
 }
+
+/// `cue backup <file>`: a consistent copy of the database, safe while the
+/// server runs. Run directories (output, artifacts) are files: copy those
+/// with the usual tools.
+pub fn backup(parser: &mut lexopt::Parser) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let a = parse(parser)?;
+    if a.help || a.positional.is_empty() {
+        print!("USAGE:\n    cue backup <file> [--config DIR]\n");
+        return if a.help {
+            Ok(())
+        } else {
+            Err("missing backup file".into())
+        };
+    }
+    let dest = PathBuf::from(&a.positional[0]);
+    if dest.exists() {
+        return Err(format!("{} already exists", dest.display()));
+    }
+    let s = store(&a)?;
+    // Create it private first: the database holds password and token hashes.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&dest)
+        .and_then(|f| f.set_permissions(std::fs::Permissions::from_mode(0o600)))
+        .map_err(|e| format!("{}: {e}", dest.display()))?;
+    // VACUUM INTO wants a missing or empty file; ours is empty and private.
+    if let Err(e) = s.backup_to(&dest) {
+        let _ = std::fs::remove_file(&dest);
+        return Err(format!("backup failed: {e}"));
+    }
+    println!("backed up the database to {}", dest.display());
+    Ok(())
+}

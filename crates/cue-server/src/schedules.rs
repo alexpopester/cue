@@ -256,7 +256,7 @@ async fn fire(st: &Arc<AppState>, e: &Entry) -> (Option<String>, Option<String>)
             .await
         {
             Ok(row) => Ok(row.id.to_string()),
-            Err(SubmitError::LimitReached(m)) => Err((user, m)),
+            Err(SubmitError::LimitReached(m) | SubmitError::LowDisk(m)) => Err((user, m)),
             Err(SubmitError::Io(m)) => Err((user, format!("could not start: {m}"))),
         }
     }

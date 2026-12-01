@@ -30,6 +30,8 @@ const PID_GRACE_MS: i64 = 15_000;
 #[derive(Debug)]
 pub enum SubmitError {
     LimitReached(String),
+    /// Less than `min_free_space` left on the data disk.
+    LowDisk(String),
     Io(String),
 }
 
@@ -47,6 +49,10 @@ pub struct Runner {
     pub collect_roots: Vec<PathBuf>,
     pub supervisor_exe: PathBuf,
     pub max_concurrent: u32,
+    /// `[runner] max_output` for scripts without their own (0: none).
+    pub default_max_output: u64,
+    /// `[runner] min_free_space` (0: no check).
+    pub min_free_space: u64,
     pub events: broadcast::Sender<RunRow>,
     pump_lock: Mutex<()>,
 }
@@ -61,6 +67,14 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 impl Runner {
+    /// Free bytes on the disk holding the runs dir, and whether that is
+    /// below `min_free_space`.
+    pub fn disk(&self) -> Result<(u64, bool), String> {
+        let s = rustix::fs::statvfs(&self.runs_dir).map_err(|e| e.to_string())?;
+        let free = s.f_bavail.saturating_mul(s.f_frsize);
+        Ok((free, self.min_free_space > 0 && free < self.min_free_space))
+    }
+
     pub fn new(
         store: Arc<Store>,
         runs_dir: PathBuf,
@@ -74,6 +88,8 @@ impl Runner {
             collect_roots: Vec::new(),
             supervisor_exe,
             max_concurrent,
+            default_max_output: 0,
+            min_free_space: 0,
             events,
             pump_lock: Mutex::new(()),
         }
@@ -194,6 +210,13 @@ impl Runner {
             )));
         }
 
+        if let Ok((free, true)) = self.disk() {
+            return Err(SubmitError::LowDisk(format!(
+                "only {} MB free on the data disk (min_free_space is {} MB); free some space or lower the limit",
+                free >> 20,
+                self.min_free_space >> 20
+            )));
+        }
         let id = launch.run_id.unwrap_or_default();
         let dir = self.runs_dir.join(id.to_string());
         let io = |e: std::io::Error| SubmitError::Io(e.to_string());
@@ -253,7 +276,9 @@ impl Runner {
             cwd: script.cwd.clone(),
             timeout_ms: script.timeout.map(|d| d.as_millis() as u64),
             stop_grace_ms: script.stop_grace.as_millis() as u64,
-            max_output: script.max_output,
+            max_output: script
+                .max_output
+                .or((self.default_max_output > 0).then_some(self.default_max_output)),
             mask: launch.mask,
             pty: script
                 .interactive
@@ -347,6 +372,9 @@ impl Runner {
         let spawned = tokio::process::Command::new(&self.supervisor_exe)
             .arg("supervise")
             .arg(&row.run_dir)
+            // The supervisor (and so the script) doesn't get Cue's environment.
+            .env_clear()
+            .envs(spec::inherited_env())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

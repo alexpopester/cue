@@ -95,7 +95,15 @@ export type Schedule = {
 	last_error: string | null;
 };
 export type NewSchedule = { script: string; name?: string; when: string; timezone?: string; params?: Record<string, unknown>; on_missed?: 'skip' | 'run_once' };
-export type Storage = { runs: number; runs_bytes: number; database_bytes: number; retention: Record<string, number> };
+export type Storage = {
+	runs: number;
+	runs_bytes: number;
+	database_bytes: number;
+	free_bytes: number;
+	min_free_bytes: number;
+	low_disk: boolean;
+	retention: Record<string, number>;
+};
 export type Delivery = { id: string; at: number; channel: string; event: string; run_id: string; ok: boolean; attempts: number; error: string | null };
 export type Subscription = { id: number; user: string; script_id: string; events: string[]; kind: 'ntfy' | 'webhook'; url: string; created_at: number };
 export type AuditEvent = { id: number; at: number; actor: string; action: string; target: string | null; detail: unknown };

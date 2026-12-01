@@ -233,3 +233,20 @@ pub fn socket_path(run_dir: &std::path::Path) -> PathBuf {
         PathBuf::from(format!("/tmp/cue-{hash}.sock"))
     }
 }
+
+/// Environment variables passed through from Cue to supervisors and scripts.
+/// Everything else Cue was started with (secrets in particular) stays out;
+/// scripts get this, the `RUN_*` / `CUE_*` variables and their own `env`.
+pub const INHERITED_ENV: [&str; 9] = [
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LANGUAGE", "TZ", "TMPDIR",
+];
+
+/// The current process's values for [`INHERITED_ENV`] and `LC_*`.
+pub fn inherited_env() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    std::env::vars_os()
+        .filter(|(k, _)| {
+            k.to_str()
+                .is_some_and(|k| INHERITED_ENV.contains(&k) || k.starts_with("LC_"))
+        })
+        .collect()
+}

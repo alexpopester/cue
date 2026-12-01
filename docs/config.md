@@ -44,7 +44,7 @@ unit: `512`, `64kb`, `100mb`, `1gb` (binary multiples; `k`, `m`, `g` also work).
 | `max_concurrent` | integer | none | At most this many runs of this script at once (per `concurrency_key`). |
 | `on_limit` | `"queue"` \| `"reject"` | `"queue"` | What happens to a run over `max_concurrent`: wait for a slot, or fail with HTTP 409. |
 | `concurrency_key` | template | | Count `max_concurrent` per rendered key, e.g. `"{env}"` = one run per environment. |
-| `max_output` | size | unlimited | Stop recording output past this size. The run carries on, and is marked truncated. |
+| `max_output` | size | `[runner] max_output` (100 MB) | Stop recording output past this size. The run carries on, and is marked truncated. |
 | `artifacts` | array of globs | `[]` | Files the script is expected to write to `$RUN_ARTIFACTS_DIR`. The run page shows them. |
 | `collect` | array of templates | `[]` | Files to copy into the artifacts when the run ends. See [collect](#collect). |
 | `allow_secret_inputs` | bool | `false` | Let `command` option sources use `secret` parameters. |
@@ -77,7 +77,17 @@ Every run also gets these environment variables:
 | `RUN_ARTIFACTS_DIR` | Directory whose files are kept as the run's artifacts. |
 | `RUN_RESULT_JSON` | Path the script may write a [result card](#results) to. |
 | `CUE_USER` | Who started the run. |
-| `CUE_TRIGGER` | `manual`, `api` (API token), or `schedule:file:<script>:<schedule>` / `schedule:user:<id>`. |
+| `CUE_TRIGGER` | `manual`, `api` (API token), `retry_of:<run>`, or `schedule:file:<script>:<schedule>` / `schedule:user:<id>`. |
+
+Scripts don't inherit Cue's own environment. They get only `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`,
+`LANGUAGE`, `TZ`, `TMPDIR` and `LC_*` from it, plus the variables above and their own `env`. So a secret you pass to
+Cue (an OIDC secret in an environment variable, say) doesn't reach scripts that way. `command` option sources get the
+same clean environment.
+
+> **Scripts are as trusted as Cue itself.** They run as the same OS user, so a script that runs arbitrary commands
+> (an interactive shell, or one that passes text to `sh -c`) can read Cue's data directory: the database, other runs'
+> output and the secret files `server.toml` points at. Only give such scripts to people you'd trust with the host.
+> Running scripts as a separate OS user isn't built yet.
 
 ### Parameters
 
@@ -212,6 +222,8 @@ allowed_collect_roots = []         # directories `collect` may copy from
 
 [runner]
 max_concurrent = 16                # runs at once across all scripts; more are queued
+max_output = "100mb"               # output limit for scripts without their own max_output ("0": none)
+min_free_space = "1gb"             # refuse new runs (HTTP 507) when the data disk has less free ("0": no check)
 
 [auth]
 mode = "none"                      # none | local | proxy | oidc
@@ -342,6 +354,7 @@ cue token create --user <name> --name <label> [--days N]
 cue token create --service --name <label> --perms view,run [--scripts a,b] [--tags t] [--days N]
 cue token list [--json]
 cue token revoke <id>
+cue backup <file>                             # consistent copy of the database, safe while running
 cue --version
 ```
 

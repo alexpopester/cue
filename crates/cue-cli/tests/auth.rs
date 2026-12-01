@@ -481,3 +481,53 @@ fn oidc_mode_needs_the_feature() {
     assert!(err.contains("--features oidc"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn backup_while_running_and_restore() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::with(&[], "[auth]\nmode = \"local\"\n", "");
+    env.add_user("alice", "pw-alice-1234");
+    let dest = env.config_dir().join("backup.db");
+    let dest_s = dest.to_str().unwrap();
+    let (ok, out, err) = env.cli(&["backup", dest_s], "");
+    assert!(ok, "{err}");
+    assert!(out.contains("backup.db"), "{out}");
+    assert_eq!(
+        std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    // Never overwrites.
+    let (ok, _, err) = env.cli(&["backup", dest_s], "");
+    assert!(!ok);
+    assert!(err.contains("exists"), "{err}");
+
+    // Restore: the backup is a complete database.
+    let restored = tempfile_dir();
+    std::fs::create_dir_all(restored.join("data")).unwrap();
+    std::fs::copy(&dest, restored.join("data/cue.db")).unwrap();
+    std::fs::write(
+        restored.join("server.toml"),
+        format!(
+            "data_dir = \"{}/data\"\n[auth]\nmode = \"local\"\n",
+            restored.display()
+        ),
+    )
+    .unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_cue"))
+        .args(["user", "list", "--json", "--config"])
+        .arg(&restored)
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("alice"));
+    let _ = std::fs::remove_dir_all(&restored);
+}
+
+fn tempfile_dir() -> std::path::PathBuf {
+    let p = std::env::temp_dir().join(format!(
+        "cue-restore-{}-{}",
+        std::process::id(),
+        cue_core::now_ms()
+    ));
+    std::fs::create_dir_all(&p).unwrap();
+    p
+}

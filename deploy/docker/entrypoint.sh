@@ -35,4 +35,6 @@ if [ "${1:-serve}" = "serve" ] \
     fi
 fi
 
+# Cue (and the scripts it runs) never needs these again.
+unset CUE_ADMIN_PASSWORD CUE_ADMIN_USER
 exec cue "$@"

@@ -66,10 +66,12 @@
 	{#if storage}
 		<section class="card">
 			<h2>Storage</h2>
+			{#if storage.low_disk}<p class="banner error">Low disk space: new runs are refused below {formatBytes(storage.min_free_bytes)} free (<code>[runner] min_free_space</code>). Free some space or run a clean-up.</p>{/if}
 			<div class="stats">
 				<div><span class="muted">Runs</span><strong>{storage.runs}</strong></div>
 				<div><span class="muted">Run data</span><strong>{formatBytes(storage.runs_bytes)}</strong></div>
 				<div><span class="muted">Database</span><strong>{formatBytes(storage.database_bytes)}</strong></div>
+				<div><span class="muted">Free disk</span><strong class:bad={storage.low_disk}>{formatBytes(storage.free_bytes)}</strong></div>
 			</div>
 			<p class="muted small">
 				Keeping runs for {storage.retention.keep_days || '∞'} days (at most {storage.retention.keep_runs || '∞'} per script),
@@ -123,6 +125,7 @@
 {/if}
 
 <style>
+	.bad { color: var(--bad); }
 	section { margin-top: 1rem; }
 	h2 { margin: 0 0 0.6rem; font-size: 1.05rem; }
 	.stats { display: flex; gap: 2rem; flex-wrap: wrap; margin-bottom: 0.5rem; }
